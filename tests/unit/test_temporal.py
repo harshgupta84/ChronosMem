@@ -41,6 +41,15 @@ def d(y, m, dd):
     ("15 March 2023", d(2023, 3, 15), d(2023, 3, 16)),
     ("March 15th", d(2024, 3, 15), d(2024, 3, 16)),
     ("2024-06-05", d(2024, 6, 5), d(2024, 6, 6)),
+    ("tomorrow", d(2025, 1, 21), d(2025, 1, 22)),
+    ("next week", d(2025, 1, 27), d(2025, 2, 3)),
+    ("next weekend", d(2025, 2, 1), d(2025, 2, 3)),
+    ("next month", d(2025, 2, 1), d(2025, 3, 1)),
+    ("next year", d(2026, 1, 1), d(2027, 1, 1)),
+    ("next Friday", d(2025, 1, 24), d(2025, 1, 25)),
+    ("next Monday", d(2025, 1, 27), d(2025, 1, 28)),  # strictly after the anchor date
+    ("in 3 weeks", d(2025, 2, 10), d(2025, 2, 11)),
+    ("two months from now", d(2025, 3, 20), d(2025, 3, 21)),
 ])
 def test_resolve(expr, start, end):
     w = resolve(expr, A)
@@ -128,3 +137,28 @@ def test_equal_bounds_become_one_day():
 def test_contradictory_end_dropped():
     r = iv(llm_valid_from=d(2024, 5, 4), llm_valid_to=d(2023, 1, 1))
     assert r.valid_to is None and "dropped" in r.note
+
+
+def test_ambiguous_month_defaults_to_past_but_llm_future_wins():
+    # Said in March 2025: "I booked a trip to Lisbon for December"
+    march = datetime(2025, 3, 12, tzinfo=timezone.utc)
+    assert resolve("December", march).start == d(2024, 12, 1)  # past by default
+    r = fact_interval(occurred_at=march, llm_valid_from=d(2025, 12, 1), llm_valid_to=None,
+                      from_text="for December", to_text=None,
+                      category="event")
+    assert (r.valid_from, r.valid_to) == (d(2025, 12, 1), d(2026, 1, 1))
+
+
+def test_ambiguous_weekday_future_when_llm_says_so():
+    r = fact_interval(occurred_at=A, llm_valid_from=d(2025, 1, 24), llm_valid_to=None,
+                      from_text="on Friday", to_text=None, category="event")
+    assert r.valid_from == d(2025, 1, 24)
+
+
+def test_llm_cannot_move_unambiguous_or_mismatched_dates():
+    # "last weekend" is not ambiguous: LLM's future date is ignored
+    r = iv(from_text="last weekend", llm_valid_from=d(2025, 2, 1))
+    assert r.valid_from == d(2025, 1, 18)
+    # ambiguous month but LLM names a different month: keep the deterministic reading
+    r = iv(from_text="in March", llm_valid_from=d(2025, 7, 1))
+    assert r.valid_from == d(2024, 3, 1)

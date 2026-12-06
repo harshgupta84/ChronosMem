@@ -109,6 +109,81 @@ def day(dt: datetime | None) -> str:
     return dt.date().isoformat() if dt else "present"
 
 
+FILL_U = ("Unrelated, I was reading about old tea trade routes and how caravans crossed "
+          "the mountains; those journeys took months. ") * 6
+FILL_A = ("Great topic. Tea moved along overland routes with relay stations, pack animals "
+          "and careful seasonal timing. ") * 6
+
+
+def session_turns() -> list[dict]:
+    """~40-turn chat; the chunk boundary is forced between a job offer and its acceptance."""
+    from chronos_mem.core.session import Turn, chunk_turns
+
+    head = [("user", "Quick intro: I'm Arjun, I live in Hyderabad and work at Deloitte.")]
+    for _ in range(8):
+        head += [("user", FILL_U), ("assistant", FILL_A)]
+    head += [("assistant", "You might enjoy visiting Lisbon some time, it's lovely in winter."),
+             ("user", "Maybe. Big news though: I got an offer from Flipkart yesterday.")]
+    accept = ("user", "I accepted it! I start there next month and will move to Bangalore.")
+    tail = []
+    for _ in range(8):
+        tail += [("user", FILL_U), ("assistant", FILL_A)]
+    tail += [("user", "Update: I booked a trip to Lisbon for December after all."),
+             ("user", "Also I adopted a cat called Miso last weekend.")]
+    for pad in range(0, 4000, 8):
+        trial = head[:-1] + [("assistant", "Noted. " + "." * pad), head[-1], accept]
+        ch = chunk_turns([Turn(r, c) for r, c in trial])
+        if len(ch) > 1 and ch[-1][0].content.startswith("I accepted") and \
+                "offer from Flipkart" in ch[-2][-1].content:
+            return [{"role": r, "content": c} for r, c in trial + tail]
+    raise RuntimeError("could not force the chunk boundary")
+
+
+async def session_checks(client: httpx.AsyncClient) -> None:
+    print("\n== Long session (chunked; boundary forced between offer and acceptance)")
+    su = "arjun"
+    async with engine.begin() as c:
+        for tbl in ("memory_audit_log", "facts", "entities", "episodes"):
+            await c.execute(text(f"DELETE FROM {tbl} WHERE tenant_id = :t AND user_id = :u"),
+                            {"t": T, "u": su})
+    r = await client.post(f"{API}/v1/memories/ingest_session", json={
+        "tenant_id": T, "user_id": su, "agent_id": "a1", "source_type": "user_chat",
+        "session_date": "2025-03-12T09:00:00Z", "turns": session_turns()})
+    r.raise_for_status()
+    d = r.json()
+    n = len(d["episodes"])
+    print(f"  {n} episodes, totals {d['totals']}")
+    check("one LLM call per chunk", d["totals"]["llm_calls"] == n and n > 1, f"{n} chunks")
+
+    async def active(names: set[str]) -> set[str]:
+        rows = await sql(FACTS.replace(":u", "'arjun'") + f" AND {ACTIVE}")
+        return {x.val for x in rows if x.val and x.val.lower() in {m.lower() for m in names}}
+
+    check("cross-chunk reference resolved: 'accepted it' -> works at Flipkart",
+          await active({"Deloitte", "Flipkart"}) == {"Flipkart"},
+          f"{await active({'Deloitte', 'Flipkart'})}")
+    check("move in the next chunk applied: lives in Bangalore",
+          await active({"Hyderabad", "Bangalore"}) == {"Bangalore"},
+          f"{await active({'Hyderabad', 'Bangalore'})}")
+    lisbon = [x for x in await sql(FACTS.replace(":u", "'arjun'"))
+              if (x.val or "").lower() == "lisbon"]
+    check("assistant suggestion alone is not a fact; the user's booking is (one Lisbon fact)",
+          len(lisbon) == 1, f"{len(lisbon)} Lisbon facts")
+    check("'for December' said in March 2025 = December 2025 (future plan, not past)",
+          len(lisbon) == 1 and day(lisbon[0].valid_from) == "2025-12-01",
+          f"{[day(x.valid_from) for x in lisbon]}")
+    r = await client.delete(f"{API}/v1/sources", params={
+        "source_uri": d["session_uri"], "tenant_id": T, "user_id": su, "agent_id": "a1"})
+    left = await sql("SELECT count(*) FROM facts WHERE tenant_id = :t AND user_id = 'arjun'")
+    check("deleting the session source forgets every chunk's facts",
+          r.status_code == 200 and left[0][0] == 0, f"facts left={left[0][0]}")
+    r = await client.post(f"{API}/v1/memories/ingest", json={
+        "tenant_id": T, "user_id": su, "agent_id": "a1", "source_type": "user_chat",
+        "content": FILL_U * 12, "occurred_at": "2025-03-12T09:00:00Z"})
+    check("oversized single episode rejected (413), not silently truncated",
+          r.status_code == 413, f"{r.status_code}")
+
+
 async def main() -> int:
     await reset()
     async with httpx.AsyncClient(timeout=120) as client:
@@ -222,6 +297,8 @@ async def main() -> int:
         check("no ghost: search no longer returns Bangalore as a fact",
               "Bangalore" not in r["context_block"].split("RAW EVIDENCE")[0],
               r["context_block"].splitlines()[0] if r["context_block"] else "empty")
+
+        await session_checks(client)
 
     passed = sum(ok for _, ok, _ in results)
     print(f"\n== {passed}/{len(results)} checks passed")

@@ -87,7 +87,7 @@ def system_prompt() -> str:
 
 def build_user_prompt(
     text_: str, occurred_at: datetime, speaker: str, candidates: list[dict],
-    user_predicates: list[tuple[str, str]] | None = None,
+    user_predicates: list[tuple[str, str]] | None = None, context: str | None = None,
 ) -> str:
     facts = [
         {"id": c["id"], "predicate": c["predicate"], "valid_from": c["valid_from"].isoformat(),
@@ -98,6 +98,7 @@ def build_user_prompt(
         "extraction_user", occurred_at=occurred_at.isoformat(), speaker=speaker,
         existing_facts=json.dumps(facts), episode=text_,
         user_predicates=predicates.user_vocabulary(user_predicates or []),
+        previous_context=context.strip() if context and context.strip() else "(none)",
     )
 
 
@@ -118,6 +119,9 @@ class IngestRequest:
     source_uri: str | None = None
     requested_tier: int | None = None
     caller_max_tier: int = int(TrustTier.VERIFIED_SYSTEM)
+    # Text shown to the extractor for resolving references only (e.g. the tail of the
+    # previous chunk of a long session). Never extracted from; never stored as this episode.
+    context: str | None = None
 
 
 @dataclass
@@ -189,6 +193,7 @@ async def _ingest(
 
     tier = int(resolve_trust_tier(req.source_type, req.requested_tier, req.caller_max_tier))
     scan = scan_for_injection(req.raw_content, tier)
+    context = scan_for_injection(req.context, tier).sanitized_text if req.context else None
 
     # Embeddings are best-effort: a provider outage must not block persistence.
     # The stored vector is a DOCUMENT embedding; candidate lookup needs a QUERY embedding.
@@ -251,7 +256,7 @@ async def _ingest(
         with _timed(timings, "extract"):
             out = await llm.generate_structured(
                 build_user_prompt(scan.sanitized_text, req.occurred_at, req.user_id, candidates,
-                                  user_preds),
+                                  user_preds, context),
                 ExtractionOutput,
                 system_instruction=system_prompt(),
             )

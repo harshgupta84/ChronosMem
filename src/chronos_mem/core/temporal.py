@@ -29,6 +29,10 @@ class Window:
     start: datetime
     end: datetime  # exclusive
     expression: str
+    # Set when the phrase does not say past or future ("in December", "on Friday",
+    # "March 15"); resolve() assumes the most recent past occurrence. fact_interval()
+    # switches to the future occurrence when the LLM, which sees tense, dates it there.
+    ambiguous: str | None = None  # "month" | "weekday" | "daymonth"
 
 
 _WEEKDAYS = {d.lower(): i for i, d in enumerate(calendar.day_name)}
@@ -75,12 +79,12 @@ def resolve(expression: str | None, anchor: datetime) -> Window | None:
     today = anchor.astimezone(tz).date()
     raw = expression
     e = re.sub(r"\s+", " ", expression.lower().strip().strip(".,;!?"))
-    e = re.sub(r"^(on|at|during|around|about|since|from|starting|until|till|til|up to|up until|"
+    e = re.sub(r"^(on|at|for|during|around|about|since|from|starting|until|till|til|up to|up until|"
                r"through|before|by|back in|in the|in)\s+", "", e)
     e = re.sub(r"^the\s+", "", e)
 
-    def win(pair: tuple[datetime, datetime]) -> Window:
-        return Window(pair[0], pair[1], raw)
+    def win(pair: tuple[datetime, datetime], ambiguous: str | None = None) -> Window:
+        return Window(pair[0], pair[1], raw, ambiguous)
 
     if e in ("today", "tonight", "this morning", "this afternoon", "this evening", "now",
              "right now", "currently", "these days", "nowadays"):
@@ -101,11 +105,40 @@ def resolve(expression: str | None, anchor: datetime) -> Window | None:
         sat = monday - timedelta(days=2)  # Saturday of the previous calendar week
         return win(_days(sat, 2, tz))
 
+    # --- future ---
+    if e == "tomorrow":
+        return win(_days(today + timedelta(days=1), 1, tz))
+    if e in ("day after tomorrow", "the day after tomorrow"):
+        return win(_days(today + timedelta(days=2), 1, tz))
+    if e == "next week":
+        return win(_days(monday + timedelta(days=7), 7, tz))
+    if e == "next weekend":
+        return win(_days(monday + timedelta(days=12), 2, tz))
+    if e == "next month":
+        nxt = _add_months(today.replace(day=1), 1)
+        return win(_month_window(nxt.year, nxt.month, tz))
+    if e == "next year":
+        return win((_at(date(today.year + 1, 1, 1), tz), _at(date(today.year + 2, 1, 1), tz)))
+    m = re.fullmatch(r"next (" + "|".join(_WEEKDAYS) + r")", e)
+    if m:
+        delta = (_WEEKDAYS[m.group(1)] - today.weekday()) % 7 or 7  # strictly after
+        return win(_days(today + timedelta(days=delta), 1, tz))
+    m = re.fullmatch(r"(?:in )?" + _NUM + r" " + _UNIT + r" from now", e) or \
+        re.fullmatch(r"in " + _NUM + r" " + _UNIT, expression.lower().strip().strip(".,;!?"))
+    if m:
+        n, unit = _num(m.group(1)), m.group(2)
+        if unit == "day":
+            return win(_days(today + timedelta(days=n), 1, tz))
+        if unit == "week":
+            return win(_days(today + timedelta(weeks=n), 1, tz))
+        return win(_days(_add_months(today, n if unit == "month" else 12 * n), 1, tz))
+
     m = re.fullmatch(r"(last|this past|past|previous)?\s*(" + "|".join(_WEEKDAYS) + r")", e)
     if m:
         target = _WEEKDAYS[m.group(2)]
         delta = (today.weekday() - target) % 7 or 7  # strictly before the anchor date
-        return win(_days(today - timedelta(days=delta), 1, tz))
+        return win(_days(today - timedelta(days=delta), 1, tz),
+                   None if m.group(1) else "weekday")
 
     if e == "this month":
         return win(_month_window(today.year, today.month, tz))
@@ -132,10 +165,9 @@ def resolve(expression: str | None, anchor: datetime) -> Window | None:
     if m:
         month = _MONTHS[m.group(2)]
         if m.group(3):
-            year = int(m.group(3))
-        else:
-            year = today.year if month <= today.month else today.year - 1
-        return win(_month_window(year, month, tz))
+            return win(_month_window(int(m.group(3)), month, tz))
+        year = today.year if month <= today.month else today.year - 1
+        return win(_month_window(year, month, tz), "month")
 
     m = re.fullmatch(r"(\d{1,2}) (" + "|".join(_MONTHS) + r")(?:,? (\d{4}))?", e) or \
         re.fullmatch(r"(" + "|".join(_MONTHS) + r") (\d{1,2})(?:st|nd|rd|th)?(?:,? (\d{4}))?", e)
@@ -145,7 +177,7 @@ def resolve(expression: str | None, anchor: datetime) -> Window | None:
         year = int(y) if y else (today.year if (month, day) <= (today.month, today.day)
                                  else today.year - 1)
         try:
-            return win(_days(date(year, month, day), 1, tz))
+            return win(_days(date(year, month, day), 1, tz), None if y else "daymonth")
         except ValueError:
             return None
 
@@ -164,6 +196,28 @@ def resolve(expression: str | None, anchor: datetime) -> Window | None:
 
 
 ONE_DAY = timedelta(days=1)
+
+
+def _prefer_llm_tense(w: Window | None, llm: datetime | None, anchor: datetime) -> Window | None:
+    """Ambiguous phrase resolved to the past, but the LLM (which sees the tense: "I booked a
+    trip for December") dates it in the future at the SAME month/weekday/day: use the future
+    occurrence. Any other disagreement keeps the deterministic reading."""
+    if w is None or w.ambiguous is None or llm is None or llm < anchor:
+        return w
+    if w.start <= llm < w.end:
+        return w
+    tz = anchor.tzinfo or timezone.utc
+    d = llm.astimezone(tz).date()
+    s = w.start.astimezone(tz).date()
+    if w.ambiguous == "month" and d.month == s.month:
+        start, end = _month_window(d.year, d.month, tz)
+    elif w.ambiguous == "weekday" and d.weekday() == s.weekday():
+        start, end = _days(d, 1, tz)
+    elif w.ambiguous == "daymonth" and (d.month, d.day) == (s.month, s.day):
+        start, end = _days(d, 1, tz)
+    else:
+        return w
+    return Window(start, end, w.expression, None)
 
 
 @dataclass(frozen=True)
@@ -199,8 +253,10 @@ def fact_interval(
       * end <  start (contradictory)                     -> end dropped
     """
     tz = occurred_at.tzinfo or timezone.utc
-    w_from = resolve(from_text, occurred_at)
-    w_to = resolve(to_text, occurred_at)
+    w_from = _prefer_llm_tense(resolve(from_text, occurred_at), _aware(llm_valid_from, tz),
+                               occurred_at)
+    w_to = _prefer_llm_tense(resolve(to_text, occurred_at), _aware(llm_valid_to, tz),
+                             occurred_at)
     vt = w_to.start if w_to else _aware(llm_valid_to, tz)
 
     if w_from:
