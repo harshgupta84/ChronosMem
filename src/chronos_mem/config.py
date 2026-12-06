@@ -11,6 +11,11 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_embedding_model: str = "gemini-embedding-001"
     embedding_dimensions: int = 768  # must match the vector(N) columns (migration 0002)
+    # Retries on 429/5xx, and optional client-side pacing (0 = off). Set the RPMs to your
+    # quota for bulk loads; 429s are still handled (server retryDelay + shared cooldown).
+    gemini_max_attempts: int = 5
+    gemini_rpm: int = 0
+    gemini_embed_rpm: int = 0
 
     # Vertex AI instead of an AI Studio API key (same client code path).
     google_genai_use_vertexai: bool = False

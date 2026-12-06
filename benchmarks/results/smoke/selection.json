@@ -1,0 +1,8 @@
+{
+ "seed": 7,
+ "types": "knowledge-update",
+ "per_type": 1,
+ "question_ids": [
+  "71315a70"
+ ]
+}

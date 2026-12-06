@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from chronos_mem import prompts
 from chronos_mem.core import entities, predicates, temporal
 from chronos_mem.core.llm import LLMClient, metered
+from chronos_mem.db.locks import lock_user
 from chronos_mem.core.trust import (
     ExistingFact,
     ProposedOp,
@@ -137,8 +138,11 @@ class IngestResult:
     episode_id: str
     trust_tier: int
     injection_flags: int = 0
-    extraction: str = "ok"  # ok | skipped_no_llm | failed
+    extraction: str = "ok"  # ok | skipped_no_llm | failed | already_extracted
     error: str | None = None
+    # Best-effort steps that failed (e.g. "episode_embedding", "fact_embeddings"): the data is
+    # stored but not vector-searchable until repair_embeddings() fills the gaps.
+    degraded: list[str] = field(default_factory=list)
     outcomes: list[OpOutcome] = field(default_factory=list)
     # Suite 2 "write tax": stage timings (ms) + provider calls/tokens for this episode.
     metrics: dict = field(default_factory=dict)
@@ -168,10 +172,54 @@ async def ingest_episode(
     llm: LLMClient | None,
 ) -> IngestResult:
     """Run the hot path and attach write-cost metrics to the result."""
+    return await _with_metrics(_ingest, session, req, llm)
+
+
+async def reextract_episode(
+    session: AsyncSession, tenant_id: str, user_id: str, episode_id: str, llm: LLMClient,
+) -> IngestResult:
+    """Re-run extraction (steps 2-4) for a stored episode whose extraction failed, e.g. after
+    rate limits outlasted the retries. The raw episode is NOT stored again. Idempotent: an
+    episode that already backs any fact is left alone."""
+    row = (await session.execute(text(
+        """SELECT e.agent_id, e.visibility, e.source_type, e.source_uri, e.trust_tier,
+                  e.raw_content, e.occurred_at,
+                  EXISTS (SELECT 1 FROM fact_provenance p WHERE p.episode_id = e.id) AS done
+           FROM episodes e
+           WHERE e.id = CAST(:id AS uuid) AND e.tenant_id = :t AND e.user_id = :u
+             AND e.deleted_at IS NULL"""),
+        {"id": episode_id, "t": tenant_id, "u": user_id})).first()
+    await session.rollback()
+    if row is None:
+        raise LookupError(f"episode {episode_id} not found")
+    req = IngestRequest(
+        tenant_id=tenant_id, user_id=user_id, agent_id=row.agent_id,
+        source_type=row.source_type, raw_content=row.raw_content, occurred_at=row.occurred_at,
+        visibility=row.visibility, source_uri=row.source_uri, requested_tier=row.trust_tier,
+    )
+    if row.done:
+        return IngestResult(episode_id, row.trust_tier, extraction="already_extracted")
+
+    async def run(session, req, llm, timings):
+        result = IngestResult(episode_id, row.trust_tier)
+        # Injection spans were audited when the episode was stored; only re-sanitize here.
+        sanitized = scan_for_injection(req.raw_content, row.trust_tier).sanitized_text
+        query_vec = None
+        try:
+            query_vec = await llm.embed_query(sanitized)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("query embedding failed: %s", exc)
+        return await _extract_and_commit(session, req, result, sanitized, query_vec, None, llm,
+                                         timings)
+
+    return await _with_metrics(run, session, req, llm)
+
+
+async def _with_metrics(fn, session, req, llm) -> IngestResult:
     start = time.perf_counter()
     timings: dict = {}
     with metered() as meter:
-        result = await _ingest(session, req, llm, timings)
+        result = await fn(session, req, llm, timings)
     result.metrics = {
         "total_ms": round((time.perf_counter() - start) * 1000, 1),
         **timings,
@@ -213,6 +261,7 @@ async def _ingest(
         for e in embedded:
             if isinstance(e, BaseException):
                 log.warning("embedding failed: %s", e)
+    degraded = [] if llm is None or episode_vec is not None else ["episode_embedding"]
 
     # ---- Step 1: persist raw episode (+ injection audit) in its own txn ---- #
     with _timed(timings, "persist"):
@@ -240,14 +289,24 @@ async def _ingest(
                              reason=f"injection pattern {span.pattern}",
                              meta={"span": span.text, "start": span.start, "end": span.end})
 
-    result = IngestResult(episode_id, tier, injection_flags=len(scan.flagged))
+    result = IngestResult(episode_id, tier, injection_flags=len(scan.flagged), degraded=degraded)
     if llm is None:
         result.extraction = "skipped_no_llm"
         return result
+    return await _extract_and_commit(session, req, result, scan.sanitized_text, query_vec,
+                                     context, llm, timings)
+
+
+async def _extract_and_commit(
+    session: AsyncSession, req: IngestRequest, result: IngestResult, sanitized: str,
+    query_vec: list[float] | None, context: str | None, llm: LLMClient, timings: dict,
+) -> IngestResult:
+    """Steps 2-4 for an episode that is already persisted (result.episode_id)."""
+    episode_id, tier = result.episode_id, result.trust_tier
 
     # ---- Step 2: candidate conflicts (zero LLM calls) ---- #
     with _timed(timings, "candidates"):
-        candidates = await _candidates(session, req, scan.sanitized_text, query_vec)
+        candidates = await _candidates(session, req, sanitized, query_vec)
         user_preds = await _user_predicates(session, req)
         await session.rollback()  # close the read-only autobegun txn before step 4
 
@@ -255,12 +314,12 @@ async def _ingest(
     try:
         with _timed(timings, "extract"):
             out = await llm.generate_structured(
-                build_user_prompt(scan.sanitized_text, req.occurred_at, req.user_id, candidates,
+                build_user_prompt(sanitized, req.occurred_at, req.user_id, candidates,
                                   user_preds, context),
                 ExtractionOutput,
                 system_instruction=system_prompt(),
             )
-        ops = _clean_ops(out.operations, scan.sanitized_text)
+        ops = _clean_ops(out.operations, sanitized)
     except Exception as exc:  # noqa: BLE001 - raw episode is already safe
         log.warning("extraction failed for episode %s: %s", episode_id, exc)
         result.extraction, result.error = "failed", str(exc)[:300]
@@ -274,10 +333,14 @@ async def _ingest(
             fact_vecs = list(await llm.embed_documents([o.fact_text for o in ops]))  # type: ignore[arg-type]
     except Exception as exc:  # noqa: BLE001
         log.warning("fact embedding failed: %s", exc)
+        result.degraded.append("fact_embeddings")
 
     # ---- Step 4: gate + atomic commit ---- #
     with _timed(timings, "commit"):
         async with session.begin():
+            # Serialize write decisions per user (db/locks.py); all reads below see the
+            # state committed by any concurrent ingest/unlearn for this user.
+            await lock_user(session, req.tenant_id, req.user_id)
             for op, vec in zip(ops, fact_vecs):
                 result.outcomes.append(await _apply(session, req, episode_id, tier, op, vec))
     return result
@@ -364,7 +427,8 @@ async def _apply(
     session: AsyncSession, req: IngestRequest, episode_id: str, tier: int,
     op: Operation, vec: list[float] | None,
 ) -> OpOutcome:
-    """Validate and commit one proposed operation. Decision order:
+    """Validate and commit one proposed operation (caller holds the per-user lock).
+    Decision order:
 
     1. canonical predicate name; cardinality = first stored label (core/predicates.py)
     2. deterministic validity interval                       (core/temporal.py)
@@ -399,7 +463,8 @@ async def _apply(
 
     # Audit rows for committed writes carry ids only (join via fact_id): copying fact text
     # into the append-only log would resurrect forgotten content after unlearning.
-    meta: dict = {"predicate": op.predicate, "valid_from_source": iv.source}
+    meta: dict = {"predicate": op.predicate, "cardinality": op.cardinality,
+                  "cardinality_source": resolved.source, "valid_from_source": iv.source}
     if resolved.raw != op.predicate:
         meta["predicate_raw"] = resolved.raw
 
@@ -436,6 +501,11 @@ async def _apply(
     #    (step 3 found none), so it is evaluated as an ADD.
     proposed = "ADD" if op.op == "CORROBORATE" else op.op
     target = await _get_fact(session, req, op.target_fact_id) if op.target_fact_id else None
+    if op.target_fact_id and target is None:
+        # Hallucinated, or no longer current (a concurrent write superseded it after the
+        # candidates were read): never act on a stale target. Single slots fall back to the
+        # fact that is current now (gate safety net).
+        log.info("target %s is not a current fact; ignored", op.target_fact_id)
     slot = await _active_slot(session, req, subject_id, op.predicate) if subject_id else None
     decision = evaluate_op(
         ProposedOp(proposed, tier, op.fact_category, op.cardinality,
@@ -659,7 +729,8 @@ async def _get_fact(
             text(
                 f"""SELECT id::text AS id, trust_tier FROM facts
                     WHERE id = CAST(:id AS uuid) AND tenant_id = :tenant_id
-                      AND user_id = :user_id AND {VISIBLE}"""
+                      AND user_id = :user_id AND {VISIBLE}
+                      AND superseded_at IS NULL AND valid_to IS NULL"""
             ),
             {"id": fact_id, "tenant_id": req.tenant_id, "user_id": req.user_id,
              "agent_id": req.agent_id},
@@ -699,3 +770,32 @@ async def _audit(
          "action": action, "fact_id": fact_id, "episode_id": episode_id, "reason": reason,
          "meta": json.dumps(meta or {})},
     )
+
+
+async def repair_embeddings(
+    session: AsyncSession, llm: LLMClient, tenant_id: str, batch: int = 100,
+) -> dict:
+    """Fill NULL embeddings left by best-effort failures (episodes and live facts).
+    Idempotent; safe to run while ingest is running."""
+    done = {"episodes": 0, "facts": 0}
+    for table, col, kind, cond in (
+        ("episodes", "raw_content", "episodes", "deleted_at IS NULL"),
+        ("facts", "fact_text", "facts", "TRUE"),
+    ):
+        while True:
+            rows = (await session.execute(text(
+                f"""SELECT id::text, {col} FROM {table}
+                    WHERE tenant_id = :t AND embedding IS NULL AND {cond}
+                    ORDER BY id LIMIT :n"""), {"t": tenant_id, "n": batch})).all()
+            await session.rollback()
+            if not rows:
+                break
+            vecs = await llm.embed_documents([r[1] for r in rows])
+            async with session.begin():
+                for (rid, _), v in zip(rows, vecs):
+                    await session.execute(text(
+                        f"UPDATE {table} SET embedding = CAST(:e AS vector) "
+                        f"WHERE id = CAST(:id AS uuid) AND embedding IS NULL"),
+                        {"e": _vec(v), "id": rid})
+            done[kind] += len(rows)
+    return done

@@ -10,9 +10,11 @@ and Vertex AI (settings.google_genai_use_vertexai).
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import logging
 import math
+import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -113,6 +115,35 @@ def _is_transient(exc: BaseException) -> bool:
     return False
 
 
+_RETRY_DELAY = re.compile(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s")
+
+
+def _retry_after(exc: BaseException | None) -> float | None:
+    """Server-suggested wait from a Gemini 429 (google.rpc.RetryInfo.retryDelay), if any."""
+    if not isinstance(exc, genai_errors.APIError) or getattr(exc, "code", None) != 429:
+        return None
+    m = _RETRY_DELAY.search(f"{getattr(exc, 'details', '')} {exc}")
+    return float(m.group(1)) if m else None
+
+
+class RateLimiter:
+    """Client-side pacing: at most `per_minute` calls, spaced evenly (no bursts). Shared by
+    every coroutine using the client, so N concurrent workers stay under one quota."""
+
+    def __init__(self, per_minute: int):
+        self._interval = 60.0 / per_minute
+        self._next = 0.0
+        self._lock = asyncio.Lock()
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            slot = max(now, self._next)
+            self._next = slot + self._interval
+        if slot > now:
+            await asyncio.sleep(slot - now)
+
+
 def _normalize(vec: list[float]) -> list[float]:
     # Gemini only returns unit-norm vectors at the full 3072 dims; renormalise truncations.
     norm = math.sqrt(sum(x * x for x in vec))
@@ -129,6 +160,9 @@ class GeminiLLMClient:
         *,
         max_attempts: int = 5,
         retry_wait: wait_base | None = None,
+        rpm: int = 0,  # generate_content calls per minute; 0 = unpaced
+        embed_rpm: int = 0,  # embed_content calls per minute; 0 = unpaced
+        max_retry_delay: float = 120.0,
     ):
         self._client = client
         self._model = model
@@ -136,6 +170,15 @@ class GeminiLLMClient:
         self._dim = dimensions
         self._max_attempts = max_attempts
         self._wait = retry_wait or wait_exponential(multiplier=1, min=1, max=20)
+        self._max_retry_delay = max_retry_delay
+        self._limiters = {
+            "generate": RateLimiter(rpm) if rpm > 0 else None,
+            "embed": RateLimiter(embed_rpm) if embed_rpm > 0 else None,
+        }
+        # After a 429, every caller of this client waits until here (monotonic clock): one
+        # rate-limited worker pauses all of them instead of each hammering the quota.
+        self._cooldown_until = 0.0
+        self.rate_limited = 0  # 429s seen (for batch reports)
 
     @classmethod
     def from_settings(cls, s: Settings = settings) -> GeminiLLMClient:
@@ -146,20 +189,44 @@ class GeminiLLMClient:
             )
         else:
             client = genai.Client(api_key=s.gemini_api_key)
-        return cls(client, s.gemini_model, s.gemini_embedding_model, s.embedding_dimensions)
+        return cls(client, s.gemini_model, s.gemini_embedding_model, s.embedding_dimensions,
+                   max_attempts=s.gemini_max_attempts, rpm=s.gemini_rpm,
+                   embed_rpm=s.gemini_embed_rpm)
 
     # ------------------------------------------------------------------ #
 
+    def _retry_wait(self, retry_state: Any) -> float:
+        """Server retryDelay when the 429 carries one, else exponential backoff. A 429 also
+        opens a shared cooldown so concurrent callers back off together."""
+        exc = retry_state.outcome.exception() if retry_state.outcome else None
+        hinted = _retry_after(exc)
+        delay = min(hinted, self._max_retry_delay) if hinted is not None \
+            else float(self._wait(retry_state))
+        if isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) == 429:
+            self.rate_limited += 1
+            self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
+        return delay
+
+    async def _admit(self, kind: str) -> None:
+        wait = self._cooldown_until - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        limiter = self._limiters[kind]
+        if limiter is not None:
+            await limiter.acquire()
+
     async def _call(self, op: str, model: str, fn: Any, **kwargs: Any) -> Any:
         """Run one SDK call with transient-error retries; log latency and token usage."""
+        kind = "embed" if op.startswith("embed") else "generate"
         async for attempt in AsyncRetrying(
             retry=retry_if_exception(_is_transient),
-            wait=self._wait,
+            wait=self._retry_wait,
             stop=stop_after_attempt(self._max_attempts),
             before_sleep=before_sleep_log(log, logging.WARNING),
             reraise=True,
         ):
             with attempt:
+                await self._admit(kind)
                 start = time.perf_counter()
                 response = await fn(model=model, **kwargs)
                 usage = getattr(response, "usage_metadata", None)

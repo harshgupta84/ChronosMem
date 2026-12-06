@@ -184,6 +184,32 @@ async def session_checks(client: httpx.AsyncClient) -> None:
           r.status_code == 413, f"{r.status_code}")
 
 
+async def concurrency_checks(client: httpx.AsyncClient) -> None:
+    print("\n== Concurrency (5 simultaneous moves for one user)")
+    cu = "kabir"
+    async with engine.begin() as c:
+        for tbl in ("memory_audit_log", "facts", "entities", "episodes"):
+            await c.execute(text(f"DELETE FROM {tbl} WHERE tenant_id = :t AND user_id = :u"),
+                            {"t": T, "u": cu})
+
+    async def say(content: str, when: str):
+        r = await client.post(f"{API}/v1/memories/ingest", json={
+            "tenant_id": T, "user_id": cu, "agent_id": "a1", "source_type": "user_chat",
+            "content": content, "occurred_at": when})
+        r.raise_for_status()
+
+    await say("I live in Chennai.", "2025-01-01T10:00:00Z")
+    cities = ["Kochi", "Indore", "Nagpur", "Surat", "Patna"]
+    await asyncio.gather(*(say(f"I just moved to {c}.", f"2025-0{i + 2}-01T10:00:00Z")
+                           for i, c in enumerate(cities)))
+    rows = await sql(FACTS.replace(":u", "'kabir'") + f" AND {ACTIVE}")
+    active = {x.val for x in rows if x.val in set(cities) | {"Chennai"}}
+    check("exactly one current residence after concurrent moves", len(active) == 1,
+          f"{active}")
+    check("the current one is the latest move (Patna, 2025-06-01)", active == {"Patna"},
+          f"{active}")
+
+
 async def main() -> int:
     await reset()
     async with httpx.AsyncClient(timeout=120) as client:
@@ -299,6 +325,7 @@ async def main() -> int:
               r["context_block"].splitlines()[0] if r["context_block"] else "empty")
 
         await session_checks(client)
+        await concurrency_checks(client)
 
     passed = sum(ok for _, ok, _ in results)
     print(f"\n== {passed}/{len(results)} checks passed")
