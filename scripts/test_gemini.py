@@ -49,8 +49,7 @@ async def main() -> int:
           f"dims={settings.embedding_dimensions}")
 
     # 1) structured extraction through the real prompt + schema
-    from chronos_mem import prompts
-    from chronos_mem.core.ingest import build_user_prompt
+    from chronos_mem.core.ingest import build_user_prompt, system_prompt
     from datetime import datetime, timezone
 
     t0 = time.perf_counter()
@@ -58,7 +57,7 @@ async def main() -> int:
         build_user_prompt("I moved to Bangalore last Friday.",
                           datetime(2026, 6, 12, tzinfo=timezone.utc), "harsh", []),
         ExtractionOutput,
-        system_instruction=prompts.load("extraction_system"),
+        system_instruction=system_prompt(),
     )
     print(f"\n[structured] {(time.perf_counter() - t0) * 1000:.0f} ms, {len(out.operations)} op(s)")
     for op in out.operations:
