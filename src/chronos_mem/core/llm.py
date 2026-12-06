@@ -1,0 +1,176 @@
+"""Provider-agnostic LLM + embedding layer (Plan.md sections 4 and 9).
+
+`LLMClient` is the only thing the rest of the engine depends on. `GeminiLLMClient` is the
+implementation backed by the unified `google-genai` SDK; it works with AI Studio API keys
+and Vertex AI (settings.google_genai_use_vertexai).
+
+`get_llm()` returns None when no credentials are configured; callers treat that as
+"extraction unavailable", never as a reason to drop the raw episode.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+from typing import Any, Protocol, TypeVar
+
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+from pydantic import BaseModel
+from tenacity import (
+    AsyncRetrying,
+    before_sleep_log,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
+from tenacity.wait import wait_base
+
+from chronos_mem.config import Settings, settings
+
+log = logging.getLogger(__name__)
+
+T = TypeVar("T", bound=BaseModel)
+
+EMBED_BATCH_LIMIT = 100  # embed_content accepts at most 100 inputs per request
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+class LLMClient(Protocol):
+    async def generate_structured(
+        self, prompt: str, response_model: type[T], system_instruction: str | None = None
+    ) -> T: ...
+
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
+
+    async def embed_query(self, query: str) -> list[float]: ...
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """429 rate limits and 5xx server errors are retried; everything else is not."""
+    if isinstance(exc, genai_errors.APIError):
+        code = getattr(exc, "code", None)
+        return code == 429 or (isinstance(code, int) and code >= 500)
+    return False
+
+
+def _normalize(vec: list[float]) -> list[float]:
+    # Gemini only returns unit-norm vectors at the full 3072 dims; renormalise truncations.
+    norm = math.sqrt(sum(x * x for x in vec))
+    return vec if norm == 0 else [x / norm for x in vec]
+
+
+class GeminiLLMClient:
+    def __init__(
+        self,
+        client: Any,
+        model: str,
+        embedding_model: str,
+        dimensions: int,
+        *,
+        max_attempts: int = 5,
+        retry_wait: wait_base | None = None,
+    ):
+        self._client = client
+        self._model = model
+        self._embedding_model = embedding_model
+        self._dim = dimensions
+        self._max_attempts = max_attempts
+        self._wait = retry_wait or wait_exponential(multiplier=1, min=1, max=20)
+
+    @classmethod
+    def from_settings(cls, s: Settings = settings) -> GeminiLLMClient:
+        if s.google_genai_use_vertexai:
+            client = genai.Client(
+                vertexai=True, project=s.google_cloud_project or None,
+                location=s.google_cloud_location,
+            )
+        else:
+            client = genai.Client(api_key=s.gemini_api_key)
+        return cls(client, s.gemini_model, s.gemini_embedding_model, s.embedding_dimensions)
+
+    # ------------------------------------------------------------------ #
+
+    async def _call(self, op: str, model: str, fn: Any, **kwargs: Any) -> Any:
+        """Run one SDK call with transient-error retries; log latency and token usage."""
+        async for attempt in AsyncRetrying(
+            retry=retry_if_exception(_is_transient),
+            wait=self._wait,
+            stop=stop_after_attempt(self._max_attempts),
+            before_sleep=before_sleep_log(log, logging.WARNING),
+            reraise=True,
+        ):
+            with attempt:
+                start = time.perf_counter()
+                response = await fn(model=model, **kwargs)
+                usage = getattr(response, "usage_metadata", None)
+                log.info(
+                    "gemini_call",
+                    extra={
+                        "op": op,
+                        "model": model,
+                        "latency_ms": round((time.perf_counter() - start) * 1000, 1),
+                        "attempt": attempt.retry_state.attempt_number,
+                        "prompt_tokens": getattr(usage, "prompt_token_count", None),
+                        "output_tokens": getattr(usage, "candidates_token_count", None),
+                        "total_tokens": getattr(usage, "total_token_count", None),
+                    },
+                )
+                return response
+
+    async def generate_structured(
+        self, prompt: str, response_model: type[T], system_instruction: str | None = None
+    ) -> T:
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=response_model,  # schema is passed natively, not in the prompt
+            temperature=0.0,
+            system_instruction=system_instruction,
+        )
+        response = await self._call(
+            "generate_structured", self._model,
+            self._client.aio.models.generate_content, contents=prompt, config=config,
+        )
+        parsed = response.parsed
+        if isinstance(parsed, response_model):
+            return parsed
+        if isinstance(parsed, (dict, list)):
+            return response_model.model_validate(parsed)
+        raise LLMError("model returned no parseable structured output")
+
+    async def _embed(self, texts: list[str], task_type: str) -> list[list[float]]:
+        out: list[list[float]] = []
+        for i in range(0, len(texts), EMBED_BATCH_LIMIT):
+            batch = texts[i : i + EMBED_BATCH_LIMIT]
+            response = await self._call(
+                f"embed[{task_type}]", self._embedding_model,
+                self._client.aio.models.embed_content, contents=batch,
+                config=types.EmbedContentConfig(
+                    task_type=task_type, output_dimensionality=self._dim
+                ),
+            )
+            vecs = [list(e.values) for e in response.embeddings]
+            if len(vecs) != len(batch) or any(len(v) != self._dim for v in vecs):
+                raise LLMError(f"unexpected embedding shape (wanted {self._dim} dims)")
+            out.extend(_normalize(v) for v in vecs)
+        return out
+
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return await self._embed(texts, "RETRIEVAL_DOCUMENT") if texts else []
+
+    async def embed_query(self, query: str) -> list[float]:
+        return (await self._embed([query], "RETRIEVAL_QUERY"))[0]
+
+
+def get_llm(s: Settings = settings) -> LLMClient | None:
+    if s.google_genai_use_vertexai:
+        if not s.google_cloud_project:
+            return None
+    elif not s.gemini_api_key:
+        return None
+    return GeminiLLMClient.from_settings(s)

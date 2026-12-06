@@ -55,7 +55,7 @@ Stores every ingested input verbatim. Enables fallback retrieval when fact extra
 | `source_uri` | TEXT, nullable | External ID of the document/email/message. Lets you delete everything from one source (`DELETE /v1/sources`). |
 | `trust_tier` | SMALLINT | Authority of the source (10-50). Inherited by facts extracted from it. |
 | `raw_content` | TEXT | The original text, unmodified. Wiped on hard-purge (GDPR). |
-| `embedding` | vector(1536), nullable | Semantic vector for raw-episode search. Null until embedded. |
+| `embedding` | vector(768), nullable | Semantic vector for raw-episode search. Null until embedded. |
 | `content_tsv` | tsvector (generated) | Auto-built full-text index of `raw_content` for BM25-style keyword search. |
 | `occurred_at` | TIMESTAMPTZ | When the event actually happened. Relative dates ("last Friday") are resolved against this, not today. |
 | `ingested_at` | TIMESTAMPTZ, default now | When the system stored it. |
@@ -74,7 +74,7 @@ Canonical things that facts talk about. Deduplicated per user so "Bangalore" is 
 | `canonical_name` | TEXT | The one agreed name ("New York City"). |
 | `entity_type` | TEXT | `person`, `org`, `location`, `project`, `preference`, `other`. Disambiguates same-named things. |
 | `aliases` | TEXT[] | Other names ("NYC"). Filled in by the cold-path alias-merge job. |
-| `embedding` | vector(1536), nullable | For semantic entity matching and alias merging. |
+| `embedding` | vector(768), nullable | For semantic entity matching and alias merging. |
 | `created_at` | TIMESTAMPTZ | When the node was first created. |
 
 Constraint: `UNIQUE (tenant_id, user_id, canonical_name, entity_type)`. Indexes: trigram GIN on `canonical_name` (fuzzy mention lookup at write time), HNSW on `embedding`.
@@ -97,7 +97,7 @@ The distilled, searchable memory. Each row is one statement with a validity wind
 | `cardinality` | TEXT | `single` (only one can be true, e.g. `LIVES_IN`, so a new one supersedes) or `multi` (many can coexist, e.g. `VISITED`). |
 | `trust_tier` | SMALLINT | Authority of this fact; the gate blocks lower tiers from overwriting higher ones. |
 | `confidence` | REAL 0-1 | Extractor's confidence; used in ranking. |
-| `embedding` | vector(1536), nullable | For semantic fact search and conflict pre-filtering. |
+| `embedding` | vector(768), nullable | For semantic fact search and conflict pre-filtering. |
 | `fact_tsv` | tsvector (generated) | Full-text index of `fact_text`. |
 | `valid_from` | TIMESTAMPTZ | When it became true in the real world. |
 | `valid_to` | TIMESTAMPTZ, nullable | When it stopped being true. NULL = still true. |

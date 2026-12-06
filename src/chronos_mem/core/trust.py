@@ -221,8 +221,10 @@ def evaluate_op(
     existing = target
 
     # Safety net: ADD on a single-cardinality slot that is already occupied.
+    # Also covers SUPERSEDE whose target was missing/hallucinated: it must not escape the
+    # slot check by degrading to a plain ADD.
     if (
-        effective == "ADD"
+        (effective == "ADD" or (effective == "SUPERSEDE" and existing is None))
         and proposed.cardinality == "single"
         and active_same_slot is not None
     ):

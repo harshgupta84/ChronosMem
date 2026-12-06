@@ -1,0 +1,165 @@
+"""Unit tests for the Gemini client layer. The google.genai client is fully mocked."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from google.genai import errors as genai_errors
+from pydantic import BaseModel
+from tenacity import wait_none
+
+from chronos_mem.core.llm import GeminiLLMClient, LLMError
+
+DIM = 768
+
+
+class Out(BaseModel):
+    name: str
+    score: float
+
+
+def _api_error(cls, code: int):
+    return cls(code, {"error": {"code": code, "message": "boom", "status": "X"}})
+
+
+def make_client(**kw) -> tuple[GeminiLLMClient, MagicMock]:
+    sdk = MagicMock()
+    sdk.aio.models.generate_content = AsyncMock()
+    sdk.aio.models.embed_content = AsyncMock()
+    client = GeminiLLMClient(sdk, "gemini-test", "embed-test", DIM, retry_wait=wait_none(), **kw)
+    return client, sdk
+
+
+def gen_response(parsed):
+    return SimpleNamespace(
+        parsed=parsed,
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=10, candidates_token_count=5, total_token_count=15
+        ),
+    )
+
+
+def emb_response(n: int, dim: int = DIM):
+    return SimpleNamespace(
+        embeddings=[SimpleNamespace(values=[0.1 * (i + 1)] * dim) for i in range(n)]
+    )
+
+
+async def test_structured_returns_parsed_model_and_config():
+    client, sdk = make_client()
+    sdk.aio.models.generate_content.return_value = gen_response(Out(name="a", score=0.5))
+
+    out = await client.generate_structured("hello", Out, system_instruction="be terse")
+
+    assert out == Out(name="a", score=0.5)
+    kwargs = sdk.aio.models.generate_content.call_args.kwargs
+    assert kwargs["model"] == "gemini-test"
+    assert kwargs["contents"] == "hello"  # schema is NOT duplicated in the prompt
+    cfg = kwargs["config"]
+    assert cfg.response_mime_type == "application/json"
+    assert cfg.response_schema is Out
+    assert cfg.temperature == 0.0
+    assert cfg.system_instruction == "be terse"
+
+
+async def test_structured_validates_dict_fallback():
+    client, sdk = make_client()
+    sdk.aio.models.generate_content.return_value = gen_response({"name": "b", "score": 1})
+    assert (await client.generate_structured("x", Out)).name == "b"
+
+
+async def test_structured_unparseable_raises():
+    client, sdk = make_client()
+    sdk.aio.models.generate_content.return_value = gen_response(None)
+    with pytest.raises(LLMError):
+        await client.generate_structured("x", Out)
+
+
+async def test_embed_documents_batch_dims_task_type_and_norm():
+    client, sdk = make_client()
+    sdk.aio.models.embed_content.return_value = emb_response(3)
+
+    vecs = await client.embed_documents(["a", "b", "c"])
+
+    assert len(vecs) == 3 and all(len(v) == DIM for v in vecs)
+    assert all(math.isclose(math.sqrt(sum(x * x for x in v)), 1.0, rel_tol=1e-6) for v in vecs)
+    sdk.aio.models.embed_content.assert_awaited_once()  # one batched call
+    kwargs = sdk.aio.models.embed_content.call_args.kwargs
+    assert kwargs["contents"] == ["a", "b", "c"]
+    assert kwargs["model"] == "embed-test"
+    assert kwargs["config"].task_type == "RETRIEVAL_DOCUMENT"
+    assert kwargs["config"].output_dimensionality == DIM
+
+
+async def test_embed_query_uses_query_task_type():
+    client, sdk = make_client()
+    sdk.aio.models.embed_content.return_value = emb_response(1)
+
+    vec = await client.embed_query("where do I live?")
+
+    assert len(vec) == DIM
+    cfg = sdk.aio.models.embed_content.call_args.kwargs["config"]
+    assert cfg.task_type == "RETRIEVAL_QUERY"
+    assert cfg.output_dimensionality == DIM
+
+
+async def test_embed_documents_splits_over_100():
+    client, sdk = make_client()
+    sdk.aio.models.embed_content.side_effect = [emb_response(100), emb_response(20)]
+    vecs = await client.embed_documents([f"t{i}" for i in range(120)])
+    assert len(vecs) == 120 and sdk.aio.models.embed_content.await_count == 2
+
+
+async def test_embed_wrong_dimension_raises():
+    client, sdk = make_client()
+    sdk.aio.models.embed_content.return_value = emb_response(1, dim=3072)
+    with pytest.raises(LLMError):
+        await client.embed_query("x")
+
+
+async def test_embed_empty_makes_no_call():
+    client, sdk = make_client()
+    assert await client.embed_documents([]) == []
+    sdk.aio.models.embed_content.assert_not_awaited()
+
+
+async def test_retries_429_then_succeeds():
+    client, sdk = make_client()
+    sdk.aio.models.generate_content.side_effect = [
+        _api_error(genai_errors.ClientError, 429),
+        _api_error(genai_errors.ServerError, 503),
+        gen_response(Out(name="ok", score=1)),
+    ]
+    out = await client.generate_structured("x", Out)
+    assert out.name == "ok"
+    assert sdk.aio.models.generate_content.await_count == 3
+
+
+async def test_gives_up_after_max_attempts():
+    client, sdk = make_client(max_attempts=3)
+    sdk.aio.models.embed_content.side_effect = _api_error(genai_errors.ClientError, 429)
+    with pytest.raises(genai_errors.ClientError):
+        await client.embed_query("x")
+    assert sdk.aio.models.embed_content.await_count == 3
+
+
+async def test_non_transient_error_not_retried():
+    client, sdk = make_client()
+    sdk.aio.models.generate_content.side_effect = _api_error(genai_errors.ClientError, 400)
+    with pytest.raises(genai_errors.ClientError):
+        await client.generate_structured("x", Out)
+    assert sdk.aio.models.generate_content.await_count == 1
+
+
+async def test_logs_model_latency_and_tokens(caplog):
+    client, sdk = make_client()
+    sdk.aio.models.generate_content.return_value = gen_response(Out(name="a", score=1))
+    with caplog.at_level("INFO", logger="chronos_mem.core.llm"):
+        await client.generate_structured("x", Out)
+    rec = next(r for r in caplog.records if r.message == "gemini_call")
+    assert rec.model == "gemini-test"
+    assert rec.latency_ms >= 0
+    assert (rec.prompt_tokens, rec.output_tokens, rec.total_tokens) == (10, 5, 15)

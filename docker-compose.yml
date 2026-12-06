@@ -41,5 +41,23 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # Dev tooling, not started by `up`. Run with:
+  #   docker compose run --rm test                           # unit tests
+  #   docker compose run --rm test python scripts/test_gemini.py   # live Gemini smoke test
+  test:
+    profiles: ["tools"]
+    build:
+      context: .
+      target: dev
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-chronos}:${POSTGRES_PASSWORD:-chronos}@db:5432/${POSTGRES_DB:-chronosmem}
+    volumes:
+      - ./tests:/app/tests
+      - ./scripts:/app/scripts
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
 volumes:
   pgdata:

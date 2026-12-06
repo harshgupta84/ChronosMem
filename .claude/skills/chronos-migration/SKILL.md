@@ -15,6 +15,6 @@ Never edit `0001_initial_schema.py` once applied; add a new revision.
 ## Rules from Plan.md
 - Trust tiers are exactly 10/20/30/40/50 (CHECK constraint); do not add others.
 - Bi-temporal columns on `facts`: `valid_from`, `valid_to`, `ingested_at`, `superseded_at`, `superseded_by_id`. Never drop or repurpose them.
-- Embedding columns are `vector(1536)`; changing the dimension needs a migration plus re-embedding plan and `EMBEDDING_DIM` update.
+- Embedding columns are `vector(768)` (migration 0002, gemini-embedding-001); changing the dimension needs a migration plus re-embedding plan and `EMBEDDING_DIMENSIONS` update.
 - Keep `fact_provenance` FKs `ON DELETE CASCADE`; cascading unlearning depends on it.
 - `memory_audit_log.action` CHECK list must include any new audit action you introduce.

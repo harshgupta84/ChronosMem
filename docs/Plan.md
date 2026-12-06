@@ -111,7 +111,7 @@ CREATE TABLE episodes (
     source_uri      TEXT,                                -- external doc/email/message ID for cascading delete
     trust_tier      SMALLINT NOT NULL CHECK (trust_tier IN (10, 20, 30, 40, 50)),
     raw_content     TEXT NOT NULL,
-    embedding       vector(1536),
+    embedding       vector(768),
     content_tsv     tsvector GENERATED ALWAYS AS (to_tsvector('english', raw_content)) STORED,
     occurred_at     TIMESTAMPTZ NOT NULL,                -- Event time (when conversation/event happened)
     ingested_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),  -- System time (when saved)
@@ -131,7 +131,7 @@ CREATE TABLE entities (
     canonical_name  TEXT NOT NULL,
     entity_type     TEXT NOT NULL,                       -- 'person' | 'org' | 'location' | 'project' | 'preference' | 'other'
     aliases         TEXT[] NOT NULL DEFAULT '{}',
-    embedding       vector(1536),
+    embedding       vector(768),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (tenant_id, user_id, canonical_name, entity_type)
 );
@@ -155,7 +155,7 @@ CREATE TABLE facts (
     cardinality         TEXT NOT NULL DEFAULT 'single',  -- 'single' (e.g. LIVES_IN) vs 'multi' (e.g. VISITED)
     trust_tier          SMALLINT NOT NULL CHECK (trust_tier IN (10, 20, 30, 40, 50)),
     confidence          REAL NOT NULL DEFAULT 1.0 CHECK (confidence >= 0 AND confidence <= 1),
-    embedding           vector(1536),
+    embedding           vector(768),
     fact_tsv            tsvector GENERATED ALWAYS AS (to_tsvector('english', fact_text)) STORED,
 
     -- Bi-temporal columns
