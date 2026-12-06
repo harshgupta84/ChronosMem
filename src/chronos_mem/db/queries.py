@@ -76,9 +76,12 @@ def fact_filter(alias: str, t: Temporal) -> str:
     """
     parts = [_acl(alias)]
     if t.valid is None and t.belief is None:
+        # Current truth. Past EVENTS stay true ("attended a concert") even though their
+        # interval has closed, so they are included; ended states are not.
         parts.append(
             f"{alias}.superseded_at IS NULL AND {alias}.valid_from <= :now "
-            f"AND ({alias}.valid_to IS NULL OR {alias}.valid_to > :now)"
+            f"AND ({alias}.valid_to IS NULL OR {alias}.valid_to > :now "
+            f"OR {alias}.fact_category = 'event')"
         )
     if t.valid is not None:
         parts.append(
