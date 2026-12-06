@@ -16,6 +16,8 @@ import asyncio
 import json
 import logging
 import re
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Literal
@@ -26,7 +28,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronos_mem import prompts
-from chronos_mem.core.llm import LLMClient
+from chronos_mem.core.llm import LLMClient, metered
 from chronos_mem.core.trust import (
     ExistingFact,
     ProposedOp,
@@ -121,6 +123,8 @@ class IngestResult:
     extraction: str = "ok"  # ok | skipped_no_llm | failed
     error: str | None = None
     outcomes: list[OpOutcome] = field(default_factory=list)
+    # Suite 2 "write tax": stage timings (ms) + provider calls/tokens for this episode.
+    metrics: dict = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -132,10 +136,40 @@ def _vec(v: list[float] | None) -> str | None:
     return None if v is None else "[" + ",".join(f"{x:.7g}" for x in v) + "]"
 
 
+@contextmanager
+def _timed(timings: dict, stage: str):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        timings[f"{stage}_ms"] = round((time.perf_counter() - start) * 1000, 1)
+
+
 async def ingest_episode(
     session: AsyncSession,
     req: IngestRequest,
     llm: LLMClient | None,
+) -> IngestResult:
+    """Run the hot path and attach write-cost metrics to the result."""
+    start = time.perf_counter()
+    timings: dict = {}
+    with metered() as meter:
+        result = await _ingest(session, req, llm, timings)
+    result.metrics = {
+        "total_ms": round((time.perf_counter() - start) * 1000, 1),
+        **timings,
+        **meter.summary(),
+        "operations": len(result.outcomes),
+    }
+    log.info("ingest", extra={"episode_id": result.episode_id, **result.metrics})
+    return result
+
+
+async def _ingest(
+    session: AsyncSession,
+    req: IngestRequest,
+    llm: LLMClient | None,
+    timings: dict,
 ) -> IngestResult:
     if req.occurred_at.tzinfo is None:
         raise ValueError("occurred_at must be timezone-aware")
@@ -148,11 +182,12 @@ async def ingest_episode(
     episode_vec: list[float] | None = None
     query_vec: list[float] | None = None
     if llm is not None:
-        embedded = await asyncio.gather(
-            llm.embed_documents([req.raw_content]),
-            llm.embed_query(scan.sanitized_text),
-            return_exceptions=True,
-        )
+        with _timed(timings, "embed_episode"):
+            embedded = await asyncio.gather(
+                llm.embed_documents([req.raw_content]),
+                llm.embed_query(scan.sanitized_text),
+                return_exceptions=True,
+            )
         if isinstance(embedded[0], list):
             episode_vec = embedded[0][0]
         if isinstance(embedded[1], list):
@@ -162,29 +197,30 @@ async def ingest_episode(
                 log.warning("embedding failed: %s", e)
 
     # ---- Step 1: persist raw episode (+ injection audit) in its own txn ---- #
-    async with session.begin():
-        episode_id = (
-            await session.execute(
-                text(
-                    """INSERT INTO episodes (tenant_id, user_id, agent_id, visibility,
-                           source_type, source_uri, trust_tier, raw_content, embedding, occurred_at)
-                       VALUES (:tenant_id, :user_id, :agent_id, :visibility, :source_type,
-                           :source_uri, :tier, :raw, CAST(:emb AS vector), :occurred_at)
-                       RETURNING id::text"""
-                ),
-                {
-                    "tenant_id": req.tenant_id, "user_id": req.user_id,
-                    "agent_id": req.agent_id, "visibility": req.visibility,
-                    "source_type": req.source_type, "source_uri": req.source_uri,
-                    "tier": tier, "raw": req.raw_content, "emb": _vec(episode_vec),
-                    "occurred_at": req.occurred_at,
-                },
-            )
-        ).scalar_one()
-        for span in scan.flagged:
-            await _audit(session, req, "BLOCKED_INJECTION", episode_id=episode_id,
-                         reason=f"injection pattern {span.pattern}",
-                         meta={"span": span.text, "start": span.start, "end": span.end})
+    with _timed(timings, "persist"):
+        async with session.begin():
+            episode_id = (
+                await session.execute(
+                    text(
+                        """INSERT INTO episodes (tenant_id, user_id, agent_id, visibility,
+                               source_type, source_uri, trust_tier, raw_content, embedding, occurred_at)
+                           VALUES (:tenant_id, :user_id, :agent_id, :visibility, :source_type,
+                               :source_uri, :tier, :raw, CAST(:emb AS vector), :occurred_at)
+                           RETURNING id::text"""
+                    ),
+                    {
+                        "tenant_id": req.tenant_id, "user_id": req.user_id,
+                        "agent_id": req.agent_id, "visibility": req.visibility,
+                        "source_type": req.source_type, "source_uri": req.source_uri,
+                        "tier": tier, "raw": req.raw_content, "emb": _vec(episode_vec),
+                        "occurred_at": req.occurred_at,
+                    },
+                )
+            ).scalar_one()
+            for span in scan.flagged:
+                await _audit(session, req, "BLOCKED_INJECTION", episode_id=episode_id,
+                             reason=f"injection pattern {span.pattern}",
+                             meta={"span": span.text, "start": span.start, "end": span.end})
 
     result = IngestResult(episode_id, tier, injection_flags=len(scan.flagged))
     if llm is None:
@@ -192,16 +228,18 @@ async def ingest_episode(
         return result
 
     # ---- Step 2: candidate conflicts (zero LLM calls) ---- #
-    candidates = await _candidates(session, req, scan.sanitized_text, query_vec)
-    await session.rollback()  # close the read-only autobegun txn before step 4
+    with _timed(timings, "candidates"):
+        candidates = await _candidates(session, req, scan.sanitized_text, query_vec)
+        await session.rollback()  # close the read-only autobegun txn before step 4
 
     # ---- Step 3: single structured LLM call ---- #
     try:
-        out = await llm.generate_structured(
-            build_user_prompt(scan.sanitized_text, req.occurred_at, req.user_id, candidates),
-            ExtractionOutput,
-            system_instruction=prompts.load("extraction_system"),
-        )
+        with _timed(timings, "extract"):
+            out = await llm.generate_structured(
+                build_user_prompt(scan.sanitized_text, req.occurred_at, req.user_id, candidates),
+                ExtractionOutput,
+                system_instruction=prompts.load("extraction_system"),
+            )
         ops = _clean_ops(out.operations, scan.sanitized_text)
     except Exception as exc:  # noqa: BLE001 - raw episode is already safe
         log.warning("extraction failed for episode %s: %s", episode_id, exc)
@@ -212,14 +250,16 @@ async def ingest_episode(
 
     fact_vecs: list[list[float] | None] = [None] * len(ops)
     try:
-        fact_vecs = list(await llm.embed_documents([o.fact_text for o in ops]))  # type: ignore[arg-type]
+        with _timed(timings, "embed_facts"):
+            fact_vecs = list(await llm.embed_documents([o.fact_text for o in ops]))  # type: ignore[arg-type]
     except Exception as exc:  # noqa: BLE001
         log.warning("fact embedding failed: %s", exc)
 
     # ---- Step 4: gate + atomic commit ---- #
-    async with session.begin():
-        for op, vec in zip(ops, fact_vecs):
-            result.outcomes.append(await _apply(session, req, episode_id, tier, op, vec))
+    with _timed(timings, "commit"):
+        async with session.begin():
+            for op, vec in zip(ops, fact_vecs):
+                result.outcomes.append(await _apply(session, req, episode_id, tier, op, vec))
     return result
 
 
@@ -305,9 +345,11 @@ async def _apply(
     op: Operation, vec: list[float] | None,
 ) -> OpOutcome:
     assert op.subject and op.predicate and op.fact_text
-    valid_from = op.valid_from or req.occurred_at  # anchor: occurred_at, never NOW()
-    if valid_from.tzinfo is None:
-        valid_from = valid_from.replace(tzinfo=timezone.utc)
+    valid_from = _aware(op.valid_from) or req.occurred_at  # anchor: occurred_at, never NOW()
+    valid_to = _aware(op.valid_to)
+    if valid_to is not None and valid_to <= valid_from:
+        log.warning("dropping valid_to <= valid_from for %s", op.fact_text)
+        valid_to = None
 
     subject_id = await _upsert_entity(session, req, op.subject)
     object_id = await _upsert_entity(session, req, op.object_entity) if op.object_entity else None
@@ -321,12 +363,16 @@ async def _apply(
         target=target,
         active_same_slot=slot if op.cardinality == "single" else None,
     )
-    meta = {"fact_text": op.fact_text}
+    # Audit rows for committed writes carry ids only (join via fact_id): copying fact text
+    # into the append-only log would resurrect forgotten content after unlearning.
+    meta: dict = {"predicate": op.predicate}
 
     if not decision.allowed:
         action = decision.audit_action or "BLOCKED_TRUST"
+        # Rejected content never entered memory; keeping it is the forensic record.
         await _audit(session, req, action, episode_id=episode_id,
-                     fact_id=decision.target_fact_id, reason=decision.reason, meta=meta)
+                     fact_id=decision.target_fact_id, reason=decision.reason,
+                     meta={**meta, "rejected_fact_text": op.fact_text})
         return OpOutcome(action, op.fact_text, decision.target_fact_id, decision.reason)
 
     if decision.op == "NOOP":
@@ -339,6 +385,18 @@ async def _apply(
         await _audit(session, req, "CORROBORATE", episode_id=episode_id, fact_id=fact_id,
                      reason=decision.reason, meta=meta)
         return OpOutcome("CORROBORATE", op.fact_text, fact_id, decision.reason)
+
+    effective, reason = decision.op, decision.reason
+    if decision.op == "SUPERSEDE":
+        # Backdating guard: a "replacement" that starts BEFORE the fact it would replace is a
+        # historical statement ("I used to live in Delhi"), not a change. Store it as a closed
+        # past fact ending where the current one begins; leave the current fact untouched.
+        current_from = await _valid_from(session, decision.target_fact_id)
+        if current_from is not None and valid_from < current_from:
+            effective = "ADD"
+            valid_to = min(valid_to, current_from) if valid_to else current_from
+            reason = (f"backdated: starts before active fact {decision.target_fact_id}; "
+                      f"stored as historical, ending {current_from.date().isoformat()}")
 
     fact_id = (
         await session.execute(
@@ -360,13 +418,13 @@ async def _apply(
                 "literal": None if object_id else op.object_literal,
                 "fact_text": op.fact_text, "category": op.fact_category,
                 "cardinality": op.cardinality, "tier": tier, "confidence": op.confidence,
-                "emb": _vec(vec), "valid_from": valid_from, "valid_to": op.valid_to,
+                "emb": _vec(vec), "valid_from": valid_from, "valid_to": valid_to,
             },
         )
     ).scalar_one()
     await _provenance(session, fact_id, episode_id, op, req.raw_content)
 
-    if decision.op == "SUPERSEDE":
+    if effective == "SUPERSEDE":
         await session.execute(
             text(
                 """UPDATE facts SET valid_to = :valid_from, superseded_at = NOW(),
@@ -379,9 +437,26 @@ async def _apply(
         )
         meta["supersedes"] = decision.target_fact_id
 
-    await _audit(session, req, decision.op, episode_id=episode_id, fact_id=fact_id,
-                 reason=decision.reason, meta=meta)
-    return OpOutcome(decision.op, op.fact_text, fact_id, decision.reason)
+    await _audit(session, req, effective, episode_id=episode_id, fact_id=fact_id,
+                 reason=reason, meta=meta)
+    return OpOutcome(effective, op.fact_text, fact_id, reason)
+
+
+def _aware(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+async def _valid_from(session: AsyncSession, fact_id: str | None) -> datetime | None:
+    if not fact_id:
+        return None
+    row = (
+        await session.execute(
+            text("SELECT valid_from FROM facts WHERE id = CAST(:id AS uuid)"), {"id": fact_id}
+        )
+    ).first()
+    return row[0] if row else None
 
 
 async def _upsert_entity(session: AsyncSession, req: IngestRequest, ref: EntityOut) -> str:

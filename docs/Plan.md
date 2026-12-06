@@ -212,8 +212,11 @@ CREATE TABLE memory_audit_log (
    ```sql
    WHERE valid_from <= '2025-03-15T23:59:59Z'
      AND (valid_to IS NULL OR valid_to > '2025-03-15T00:00:00Z')
-     AND superseded_at IS NULL
    ```
+   > Implementation note: the original draft also had `AND superseded_at IS NULL`, which would
+   > hide every historical fact (a fact that was true in March 2025 and replaced later has
+   > `superseded_at` set). Supersession already closes `valid_to`, so valid-time queries do not
+   > filter on `superseded_at`. See `db/queries.py::fact_filter`.
 3. **Point-in-time agent belief / audit** (*"What did the agent believe on Feb 1, 2025?"*):
    ```sql
    WHERE ingested_at <= '2025-02-01T23:59:59Z'

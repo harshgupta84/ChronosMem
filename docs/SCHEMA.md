@@ -138,7 +138,7 @@ Records what the system did and what it refused to do. For inspection (`GET /v1/
 |---|---|---|
 | `id` | BIGSERIAL PK | Ordered log position. |
 | `tenant_id`, `user_id`, `agent_id` | TEXT | Whose memory and which agent. |
-| `action` | TEXT | One of: `ADD`, `SUPERSEDE`, `CORROBORATE`, `BLOCKED_TRUST` (lower tier tried to overwrite higher), `BLOCKED_INJECTION` (injection or untrusted behavioral rule), `UNLEARN` (fact deleted via cascade), `ROLLBACK_REACTIVATE` (older fact restored). CHECK-enforced. |
+| `action` | TEXT | One of: `ADD`, `SUPERSEDE`, `CORROBORATE`, `BLOCKED_TRUST` (lower tier tried to overwrite higher), `BLOCKED_INJECTION` (injection or untrusted behavioral rule), `UNLEARN` (fact deleted via cascade), `ROLLBACK_REACTIVATE` (older fact restored), `TRUST_DOWNGRADE` (fact tier lowered after its higher-tier source was unlearned; migration 0003). CHECK-enforced. |
 | `fact_id` | UUID, nullable | Fact involved. Deliberately not a foreign key, so the record survives after the fact is deleted. |
 | `episode_id` | UUID, nullable | Episode involved (same reasoning). |
 | `reason` | TEXT | Human-readable explanation of the decision. |

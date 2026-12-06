@@ -10,10 +10,13 @@ and Vertex AI (settings.google_genai_use_vertexai).
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import math
 import time
-from typing import Any, Protocol, TypeVar
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any, Iterator, Protocol, TypeVar
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -39,6 +42,57 @@ EMBED_BATCH_LIMIT = 100  # embed_content accepts at most 100 inputs per request
 
 class LLMError(RuntimeError):
     pass
+
+
+# --------------------------------------------------------------------------- #
+# Usage metering (Plan.md Suite 2 "write tax": calls, tokens, latency per operation)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class UsageMeter:
+    """Accumulates every provider call made while it is active (see `metered`)."""
+
+    calls: list[dict] = field(default_factory=list)
+
+    def record(self, **call: Any) -> None:
+        self.calls.append(call)
+
+    def summary(self) -> dict:
+        def total(key: str, kind: str | None = None) -> int:
+            return sum((c.get(key) or 0) for c in self.calls
+                       if kind is None or c["op"].startswith(kind))
+
+        gen = [c for c in self.calls if c["op"] == "generate_structured"]
+        emb = [c for c in self.calls if c["op"].startswith("embed")]
+        return {
+            "llm_calls": len(gen),
+            "embedding_calls": len(emb),
+            "retries": total("retries"),
+            "prompt_tokens": total("prompt_tokens", "generate"),
+            "output_tokens": total("output_tokens", "generate"),
+            "thinking_tokens": total("thinking_tokens", "generate"),
+            "total_tokens": total("total_tokens", "generate"),
+            "embedding_inputs": total("inputs", "embed"),
+            "llm_ms": round(sum(c["latency_ms"] for c in gen), 1),
+            "embedding_ms": round(sum(c["latency_ms"] for c in emb), 1),
+        }
+
+
+_meter: contextvars.ContextVar[UsageMeter | None] = contextvars.ContextVar(
+    "chronos_usage_meter", default=None
+)
+
+
+@contextmanager
+def metered() -> Iterator[UsageMeter]:
+    """`with metered() as m:` -> m collects every LLM/embedding call in this context."""
+    meter = UsageMeter()
+    token = _meter.set(meter)
+    try:
+        yield meter
+    finally:
+        _meter.reset(token)
 
 
 class LLMClient(Protocol):
@@ -109,18 +163,24 @@ class GeminiLLMClient:
                 start = time.perf_counter()
                 response = await fn(model=model, **kwargs)
                 usage = getattr(response, "usage_metadata", None)
-                log.info(
-                    "gemini_call",
-                    extra={
-                        "op": op,
-                        "model": model,
-                        "latency_ms": round((time.perf_counter() - start) * 1000, 1),
-                        "attempt": attempt.retry_state.attempt_number,
-                        "prompt_tokens": getattr(usage, "prompt_token_count", None),
-                        "output_tokens": getattr(usage, "candidates_token_count", None),
-                        "total_tokens": getattr(usage, "total_token_count", None),
-                    },
-                )
+                n_attempt = attempt.retry_state.attempt_number
+                call = {
+                    "op": op,
+                    "model": model,
+                    "latency_ms": round((time.perf_counter() - start) * 1000, 1),
+                    "attempt": n_attempt,
+                    "retries": n_attempt - 1,
+                    "inputs": len(kwargs["contents"]) if isinstance(kwargs.get("contents"), list)
+                    else 1,
+                    "prompt_tokens": getattr(usage, "prompt_token_count", None),
+                    "output_tokens": getattr(usage, "candidates_token_count", None),
+                    "thinking_tokens": getattr(usage, "thoughts_token_count", None),
+                    "total_tokens": getattr(usage, "total_token_count", None),
+                }
+                log.info("gemini_call", extra=call)
+                meter = _meter.get()
+                if meter is not None:
+                    meter.record(**call)
                 return response
 
     async def generate_structured(
