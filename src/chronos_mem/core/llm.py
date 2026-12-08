@@ -1,8 +1,14 @@
 """Provider-agnostic LLM + embedding layer (Plan.md sections 4 and 9).
 
-`LLMClient` is the only thing the rest of the engine depends on. `GeminiLLMClient` is the
-implementation backed by the unified `google-genai` SDK; it works with AI Studio API keys
-and Vertex AI (settings.google_genai_use_vertexai).
+`LLMClient` is the only thing the rest of the engine depends on. Two implementations:
+
+- `GeminiLLMClient`: generation + embeddings via the unified `google-genai` SDK (AI Studio
+  API keys or Vertex AI, settings.google_genai_use_vertexai).
+- `BedrockLLMClient`: generation via Amazon Bedrock's Converse API (e.g. Amazon Nova 2
+  Lite); embeddings are delegated to a Gemini client, because the vector(N) columns and
+  every stored vector come from the Gemini embedding model.
+
+settings.llm_provider ("gemini" | "bedrock") picks which one get_llm() builds.
 
 `get_llm()` returns None when no credentials are configured; callers treat that as
 "extraction unavailable", never as a reason to drop the raw episode.
@@ -16,10 +22,19 @@ import logging
 import math
 import re
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
+import boto3
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import (
+    ClientError,
+    ConnectionClosedError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
@@ -107,14 +122,6 @@ class LLMClient(Protocol):
     async def embed_query(self, query: str) -> list[float]: ...
 
 
-def _is_transient(exc: BaseException) -> bool:
-    """429 rate limits and 5xx server errors are retried; everything else is not."""
-    if isinstance(exc, genai_errors.APIError):
-        code = getattr(exc, "code", None)
-        return code == 429 or (isinstance(code, int) and code >= 500)
-    return False
-
-
 _RETRY_DELAY = re.compile(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s")
 
 
@@ -150,24 +157,21 @@ def _normalize(vec: list[float]) -> list[float]:
     return vec if norm == 0 else [x / norm for x in vec]
 
 
-class GeminiLLMClient:
+class _PacedClient:
+    """Retries, pacing and metering shared by every provider. Subclasses say which errors
+    are transient / rate limits and how to read token usage off a response."""
+
+    _log_event = "llm_call"
+
     def __init__(
         self,
-        client: Any,
-        model: str,
-        embedding_model: str,
-        dimensions: int,
         *,
         max_attempts: int = 5,
         retry_wait: wait_base | None = None,
-        rpm: int = 0,  # generate_content calls per minute; 0 = unpaced
-        embed_rpm: int = 0,  # embed_content calls per minute; 0 = unpaced
+        rpm: int = 0,  # generate calls per minute; 0 = unpaced
+        embed_rpm: int = 0,  # embed calls per minute; 0 = unpaced
         max_retry_delay: float = 120.0,
     ):
-        self._client = client
-        self._model = model
-        self._embedding_model = embedding_model
-        self._dim = dimensions
         self._max_attempts = max_attempts
         self._wait = retry_wait or wait_exponential(multiplier=1, min=1, max=20)
         self._max_retry_delay = max_retry_delay
@@ -178,32 +182,37 @@ class GeminiLLMClient:
         # After a 429, every caller of this client waits until here (monotonic clock): one
         # rate-limited worker pauses all of them instead of each hammering the quota.
         self._cooldown_until = 0.0
-        self.rate_limited = 0  # 429s seen (for batch reports)
+        self._rate_limited = 0
 
-    @classmethod
-    def from_settings(cls, s: Settings = settings) -> GeminiLLMClient:
-        if s.google_genai_use_vertexai:
-            client = genai.Client(
-                vertexai=True, project=s.google_cloud_project or None,
-                location=s.google_cloud_location,
-            )
-        else:
-            client = genai.Client(api_key=s.gemini_api_key)
-        return cls(client, s.gemini_model, s.gemini_embedding_model, s.embedding_dimensions,
-                   max_attempts=s.gemini_max_attempts, rpm=s.gemini_rpm,
-                   embed_rpm=s.gemini_embed_rpm)
+    @property
+    def rate_limited(self) -> int:
+        """Rate-limit responses seen (for batch reports)."""
+        return self._rate_limited
+
+    # --- provider hooks --- #
+    def _is_transient(self, exc: BaseException) -> bool:
+        raise NotImplementedError
+
+    def _is_rate_limit(self, exc: BaseException) -> bool:
+        raise NotImplementedError
+
+    def _retry_after(self, exc: BaseException) -> float | None:
+        return None
+
+    def _usage(self, response: Any) -> dict:
+        return {}
 
     # ------------------------------------------------------------------ #
 
     def _retry_wait(self, retry_state: Any) -> float:
-        """Server retryDelay when the 429 carries one, else exponential backoff. A 429 also
-        opens a shared cooldown so concurrent callers back off together."""
+        """Server-suggested delay when the error carries one, else exponential backoff. A
+        rate limit also opens a shared cooldown so concurrent callers back off together."""
         exc = retry_state.outcome.exception() if retry_state.outcome else None
-        hinted = _retry_after(exc)
+        hinted = self._retry_after(exc) if exc is not None else None
         delay = min(hinted, self._max_retry_delay) if hinted is not None \
             else float(self._wait(retry_state))
-        if isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) == 429:
-            self.rate_limited += 1
+        if exc is not None and self._is_rate_limit(exc):
+            self._rate_limited += 1
             self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
         return delay
 
@@ -215,11 +224,12 @@ class GeminiLLMClient:
         if limiter is not None:
             await limiter.acquire()
 
-    async def _call(self, op: str, model: str, fn: Any, **kwargs: Any) -> Any:
-        """Run one SDK call with transient-error retries; log latency and token usage."""
+    async def _call(self, op: str, model: str, fn: Any, *, inputs: int = 1) -> Any:
+        """Run one provider call (`fn`: zero-arg coroutine factory) with transient-error
+        retries; log latency and token usage."""
         kind = "embed" if op.startswith("embed") else "generate"
         async for attempt in AsyncRetrying(
-            retry=retry_if_exception(_is_transient),
+            retry=retry_if_exception(self._is_transient),
             wait=self._retry_wait,
             stop=stop_after_attempt(self._max_attempts),
             before_sleep=before_sleep_log(log, logging.WARNING),
@@ -228,8 +238,7 @@ class GeminiLLMClient:
             with attempt:
                 await self._admit(kind)
                 start = time.perf_counter()
-                response = await fn(model=model, **kwargs)
-                usage = getattr(response, "usage_metadata", None)
+                response = await fn()
                 n_attempt = attempt.retry_state.attempt_number
                 call = {
                     "op": op,
@@ -237,18 +246,77 @@ class GeminiLLMClient:
                     "latency_ms": round((time.perf_counter() - start) * 1000, 1),
                     "attempt": n_attempt,
                     "retries": n_attempt - 1,
-                    "inputs": len(kwargs["contents"]) if isinstance(kwargs.get("contents"), list)
-                    else 1,
-                    "prompt_tokens": getattr(usage, "prompt_token_count", None),
-                    "output_tokens": getattr(usage, "candidates_token_count", None),
-                    "thinking_tokens": getattr(usage, "thoughts_token_count", None),
-                    "total_tokens": getattr(usage, "total_token_count", None),
+                    "inputs": inputs,
+                    "prompt_tokens": None,
+                    "output_tokens": None,
+                    "thinking_tokens": None,
+                    "total_tokens": None,
+                    **self._usage(response),
                 }
-                log.info("gemini_call", extra=call)
+                log.info(self._log_event, extra=call)
                 meter = _meter.get()
                 if meter is not None:
                     meter.record(**call)
                 return response
+
+
+# --------------------------------------------------------------------------- #
+# Gemini
+# --------------------------------------------------------------------------- #
+
+
+class GeminiLLMClient(_PacedClient):
+    _log_event = "gemini_call"
+
+    def __init__(
+        self,
+        client: Any,
+        model: str,
+        embedding_model: str,
+        dimensions: int,
+        **pacing: Any,  # max_attempts, retry_wait, rpm, embed_rpm, max_retry_delay
+    ):
+        super().__init__(**pacing)
+        self._client = client
+        self._model = model
+        self._embedding_model = embedding_model
+        self._dim = dimensions
+
+    @classmethod
+    def from_settings(cls, s: Settings = settings, **overrides: Any) -> GeminiLLMClient:
+        if s.google_genai_use_vertexai:
+            client = genai.Client(
+                vertexai=True, project=s.google_cloud_project or None,
+                location=s.google_cloud_location,
+            )
+        else:
+            client = genai.Client(api_key=s.gemini_api_key)
+        pacing = {"max_attempts": s.gemini_max_attempts, "rpm": s.gemini_rpm,
+                  "embed_rpm": s.gemini_embed_rpm, **overrides}
+        return cls(client, s.gemini_model, s.gemini_embedding_model, s.embedding_dimensions,
+                   **pacing)
+
+    # 429 rate limits and 5xx server errors are retried; everything else is not.
+    def _is_transient(self, exc: BaseException) -> bool:
+        if isinstance(exc, genai_errors.APIError):
+            code = getattr(exc, "code", None)
+            return code == 429 or (isinstance(code, int) and code >= 500)
+        return False
+
+    def _is_rate_limit(self, exc: BaseException) -> bool:
+        return isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) == 429
+
+    def _retry_after(self, exc: BaseException) -> float | None:
+        return _retry_after(exc)
+
+    def _usage(self, response: Any) -> dict:
+        usage = getattr(response, "usage_metadata", None)
+        return {
+            "prompt_tokens": getattr(usage, "prompt_token_count", None),
+            "output_tokens": getattr(usage, "candidates_token_count", None),
+            "thinking_tokens": getattr(usage, "thoughts_token_count", None),
+            "total_tokens": getattr(usage, "total_token_count", None),
+        }
 
     async def generate_structured(
         self, prompt: str, response_model: type[T], system_instruction: str | None = None
@@ -261,7 +329,8 @@ class GeminiLLMClient:
         )
         response = await self._call(
             "generate_structured", self._model,
-            self._client.aio.models.generate_content, contents=prompt, config=config,
+            lambda: self._client.aio.models.generate_content(
+                model=self._model, contents=prompt, config=config),
         )
         parsed = response.parsed
         if isinstance(parsed, response_model):
@@ -274,12 +343,12 @@ class GeminiLLMClient:
         out: list[list[float]] = []
         for i in range(0, len(texts), EMBED_BATCH_LIMIT):
             batch = texts[i : i + EMBED_BATCH_LIMIT]
+            config = types.EmbedContentConfig(task_type=task_type, output_dimensionality=self._dim)
             response = await self._call(
                 f"embed[{task_type}]", self._embedding_model,
-                self._client.aio.models.embed_content, contents=batch,
-                config=types.EmbedContentConfig(
-                    task_type=task_type, output_dimensionality=self._dim
-                ),
+                lambda b=batch, c=config: self._client.aio.models.embed_content(
+                    model=self._embedding_model, contents=b, config=c),
+                inputs=len(batch),
             )
             vecs = [list(e.values) for e in response.embeddings]
             if len(vecs) != len(batch) or any(len(v) != self._dim for v in vecs):
@@ -294,10 +363,134 @@ class GeminiLLMClient:
         return (await self._embed([query], "RETRIEVAL_QUERY"))[0]
 
 
+# --------------------------------------------------------------------------- #
+# Amazon Bedrock (Converse API)
+# --------------------------------------------------------------------------- #
+
+_BEDROCK_RATE_LIMIT = {"ThrottlingException", "TooManyRequestsException"}
+_BEDROCK_TRANSIENT = _BEDROCK_RATE_LIMIT | {
+    "ServiceUnavailableException", "InternalServerException", "ModelNotReadyException",
+    "ModelTimeoutException",
+}
+_TOOL_NAME = "emit_result"
+
+
+def _inline_refs(schema: dict) -> dict:
+    """Pydantic emits $defs/$ref; tool input schemas are safer fully inlined."""
+    defs = schema.get("$defs", {})
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            if "$ref" in node:
+                return walk(defs[node["$ref"].rsplit("/", 1)[-1]])
+            return {k: walk(v) for k, v in node.items() if k != "$defs"}
+        if isinstance(node, list):
+            return [walk(v) for v in node]
+        return node
+
+    return walk(schema)
+
+
+class BedrockLLMClient(_PacedClient):
+    """Structured generation on Bedrock via forced tool use: the response model's JSON
+    schema becomes the only tool's input schema and toolChoice forces the call, so the
+    model's tool input is the structured result. Embeddings go to `embedder`."""
+
+    _log_event = "bedrock_call"
+
+    def __init__(
+        self,
+        client: Any,  # boto3 "bedrock-runtime" client
+        model: str,
+        embedder: LLMClient,
+        *,
+        max_tokens: int = 4096,
+        **pacing: Any,  # max_attempts, retry_wait, rpm, max_retry_delay
+    ):
+        super().__init__(**pacing)
+        self._client = client
+        self._model = model
+        self._embedder = embedder
+        self._max_tokens = max_tokens
+
+    @classmethod
+    def from_settings(cls, s: Settings = settings, embedder: LLMClient | None = None,
+                      **overrides: Any) -> BedrockLLMClient:
+        client = boto3.client(
+            "bedrock-runtime", region_name=s.aws_region,
+            # Retries are ours (shared cooldown + pacing), not botocore's.
+            config=BotoConfig(retries={"max_attempts": 1, "mode": "standard"},
+                              read_timeout=120, max_pool_connections=50),
+        )
+        pacing = {"max_attempts": s.bedrock_max_attempts, "rpm": s.bedrock_rpm, **overrides}
+        return cls(client, s.bedrock_model, embedder or GeminiLLMClient.from_settings(s),
+                   max_tokens=s.bedrock_max_tokens, **pacing)
+
+    @property
+    def rate_limited(self) -> int:
+        return self._rate_limited + getattr(self._embedder, "rate_limited", 0)
+
+    def _is_rate_limit(self, exc: BaseException) -> bool:
+        return isinstance(exc, ClientError) and \
+            exc.response.get("Error", {}).get("Code") in _BEDROCK_RATE_LIMIT
+
+    def _is_transient(self, exc: BaseException) -> bool:
+        if isinstance(exc, (ReadTimeoutError, EndpointConnectionError, ConnectionClosedError)):
+            return True
+        if not isinstance(exc, ClientError):
+            return False
+        code = exc.response.get("Error", {}).get("Code")
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0
+        return code in _BEDROCK_TRANSIENT or status == 429 or status >= 500
+
+    def _usage(self, response: Any) -> dict:
+        u = response.get("usage") or {}
+        return {"prompt_tokens": u.get("inputTokens"), "output_tokens": u.get("outputTokens"),
+                "total_tokens": u.get("totalTokens")}
+
+    async def generate_structured(
+        self, prompt: str, response_model: type[T], system_instruction: str | None = None
+    ) -> T:
+        request: dict[str, Any] = {
+            "modelId": self._model,
+            "messages": [{"role": "user", "content": [{"text": prompt}]}],
+            "inferenceConfig": {"maxTokens": self._max_tokens, "temperature": 0.0},
+            "toolConfig": {
+                "tools": [{"toolSpec": {
+                    "name": _TOOL_NAME,
+                    "description": f"Return the result as a {response_model.__name__} object.",
+                    "inputSchema": {"json": _inline_refs(response_model.model_json_schema())},
+                }}],
+                "toolChoice": {"tool": {"name": _TOOL_NAME}},
+            },
+        }
+        if system_instruction:
+            request["system"] = [{"text": system_instruction}]
+        response = await self._call(
+            "generate_structured", self._model,
+            lambda: asyncio.to_thread(self._client.converse, **request),
+        )
+        for block in response.get("output", {}).get("message", {}).get("content", []):
+            tool_use = block.get("toolUse")
+            if tool_use and tool_use.get("name") == _TOOL_NAME:
+                return response_model.model_validate(tool_use.get("input") or {})
+        raise LLMError(
+            f"model returned no structured output (stopReason={response.get('stopReason')})")
+
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return await self._embedder.embed_documents(texts)
+
+    async def embed_query(self, query: str) -> list[float]:
+        return await self._embedder.embed_query(query)
+
+
+def _has_gemini(s: Settings) -> bool:
+    return bool(s.google_cloud_project) if s.google_genai_use_vertexai else bool(s.gemini_api_key)
+
+
 def get_llm(s: Settings = settings) -> LLMClient | None:
-    if s.google_genai_use_vertexai:
-        if not s.google_cloud_project:
-            return None
-    elif not s.gemini_api_key:
+    if not _has_gemini(s):  # embeddings always come from Gemini
         return None
+    if s.llm_provider == "bedrock":
+        return BedrockLLMClient.from_settings(s)
     return GeminiLLMClient.from_settings(s)

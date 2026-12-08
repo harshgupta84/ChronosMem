@@ -64,7 +64,11 @@ class Operation(BaseModel):
     predicate: str | None = None
     object_entity: EntityOut | None = None
     object_literal: str | None = None
-    fact_text: str | None = None
+    fact_text: str | None = Field(
+        default=None,
+        description="Required for ADD and SUPERSEDE: the fact as one short, self-contained "
+        "sentence naming the subject, e.g. 'Harsh lives in Bangalore.'",
+    )
     fact_category: Literal["factual", "preference", "event", "behavioral_rule"] = "factual"
     cardinality: Literal["single", "multi"] = "single"
     valid_from: datetime | None = None
