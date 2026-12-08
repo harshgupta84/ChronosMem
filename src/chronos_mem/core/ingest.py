@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,6 +57,9 @@ class EntityOut(BaseModel):
     type: str = "thing"
 
 
+_DATETIME = TypeAdapter(datetime)
+
+
 class Operation(BaseModel):
     op: Literal["ADD", "SUPERSEDE", "CORROBORATE", "NOOP"]
     target_fact_id: str | None = None
@@ -78,6 +81,20 @@ class Operation(BaseModel):
     valid_to_text: str | None = None
     quote_snippet: str | None = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+
+    @field_validator("valid_from", "valid_to", mode="before")
+    @classmethod
+    def _lenient_date(cls, v: object) -> object:
+        """An unparseable model date ("2023-00-18") becomes None instead of failing the whole
+        episode's extraction; temporal resolution then falls back to the verbatim
+        valid_from_text / valid_to_text, anchored on occurred_at."""
+        if v is None or isinstance(v, datetime):
+            return v
+        try:
+            return _DATETIME.validate_python(v)
+        except ValidationError:
+            log.info("discarding unparseable model date %r", v)
+            return None
 
 
 class ExtractionOutput(BaseModel):
@@ -355,11 +372,17 @@ def _clean_ops(operations: list[Operation], episode_text: str) -> list[Operation
     for op in operations:
         if op.op == "NOOP":
             continue
-        if not (op.subject and op.predicate and op.fact_text) or (
+        if not (op.subject and op.predicate) or (
             op.object_entity is None and not op.object_literal
         ):
             log.warning("dropping incomplete operation: %s", op.fact_text)
             continue
+        if not (op.fact_text and op.fact_text.strip()):
+            # Some models omit the sentence but give the full triple: render it
+            # deterministically rather than lose the fact.
+            obj = op.object_entity.name if op.object_entity else op.object_literal
+            verb = op.predicate.replace("_", " ").lower()
+            op = op.model_copy(update={"fact_text": f"{op.subject.name} {verb} {obj}."})
         if op.quote_snippet and op.quote_snippet not in episode_text:
             op = op.model_copy(update={"quote_snippet": None})  # unverifiable quote
         ops.append(op)
