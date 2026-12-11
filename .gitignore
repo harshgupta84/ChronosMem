@@ -9,3 +9,7 @@ build/
 dist/
 benchmarks/results/*.json
 data/
+
+# Go
+/bin/
+*.state.jsonl

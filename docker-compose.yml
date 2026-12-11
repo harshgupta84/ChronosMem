@@ -17,7 +17,7 @@ services:
 
   migrate:
     build: .
-    command: ["alembic", "upgrade", "head"]
+    command: ["chronosctl", "migrate"]
     env_file: .env
     depends_on:
       db:
@@ -35,19 +35,31 @@ services:
 
   worker:
     build: .
-    command: ["python", "-m", "chronos_mem.worker"]
+    command: ["chronosmem-worker"]
     env_file: .env
     depends_on:
       migrate:
         condition: service_completed_successfully
 
-  # Dev tooling, not started by `up`. Run with:
-  #   docker compose run --rm test                           # unit tests
-  #   docker compose run --rm test python scripts/test_gemini.py   # live Gemini smoke test
+  # Admin CLI (API keys, bulk loads), not started by `up`:
+  #   docker compose run --rm ctl apikey create --tenant acme --agent support-bot --max-tier 40
+  #   docker compose run --rm -v ./data:/data ctl load --file /data/set.jsonl
+  ctl:
+    profiles: ["tools"]
+    build: .
+    entrypoint: ["chronosctl"]
+    env_file: .env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # Legacy Python tooling (benchmarks, scenario scripts), not started by `up`:
+  #   docker compose run --rm test                           # Python unit tests
   test:
     profiles: ["tools"]
     build:
       context: .
+      dockerfile: Dockerfile.python
       target: dev
     env_file: .env
     environment:
