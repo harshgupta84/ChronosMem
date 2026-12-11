@@ -102,12 +102,12 @@ func extractionSchema(strict bool) map[string]any {
 	}
 	dt := map[string]any{"type": "string", "format": "date-time"}
 	props := map[string]any{
-		"op":              map[string]any{"type": "string", "enum": []string{"ADD", "SUPERSEDE", "CORROBORATE", "NOOP"}},
-		"target_fact_id":  nullable(str),
-		"subject":         nullable(entity),
-		"predicate":       nullable(str),
-		"object_entity":   nullable(entity),
-		"object_literal":  nullable(str),
+		"op":             map[string]any{"type": "string", "enum": []string{"ADD", "SUPERSEDE", "CORROBORATE", "NOOP"}},
+		"target_fact_id": nullable(str),
+		"subject":        nullable(entity),
+		"predicate":      nullable(str),
+		"object_entity":  nullable(entity),
+		"object_literal": nullable(str),
 		"fact_text": map[string]any{"anyOf": []any{str, map[string]any{"type": "null"}},
 			"description": "Required for ADD and SUPERSEDE: the fact as one short, self-contained " +
 				"sentence naming the subject, e.g. 'Harsh lives in Bangalore.'"},

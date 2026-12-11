@@ -253,10 +253,10 @@ func (e *Engine) Search(ctx context.Context, req Request, now time.Time) (*Resul
 
 	// ---- Phase 1: independent retrievers in parallel ---- //
 	var (
-		emb                    []float32
-		factVec, factFTS       []db.Fact
-		epVec, epFTS           []db.Episode
-		hubs, matched          []string
+		emb              []float32
+		factVec, factFTS []db.Fact
+		epVec, epFTS     []db.Episode
+		hubs, matched    []string
 	)
 	eg, gctx := errgroup.WithContext(ctx)
 	eg.SetLimit(max(2, e.Parallelism))

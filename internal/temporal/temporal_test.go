@@ -10,7 +10,7 @@ import (
 var A = time.Date(2025, 1, 20, 12, 0, 0, 0, time.UTC)
 
 func d(y int, m time.Month, dd int) time.Time { return time.Date(y, m, dd, 0, 0, 0, 0, time.UTC) }
-func tp(t time.Time) *time.Time             { return &t }
+func tp(t time.Time) *time.Time               { return &t }
 
 func TestResolve(t *testing.T) {
 	cases := []struct {

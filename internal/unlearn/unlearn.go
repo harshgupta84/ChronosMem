@@ -30,12 +30,12 @@ const (
 
 // Result lists what changed.
 type Result struct {
-	EpisodesDeleted   []string `json:"episodes_deleted"`
-	FactsUnlearned    []string `json:"facts_unlearned"`
-	FactsKept         []string `json:"facts_kept_corroborated"` // still corroborated elsewhere
-	FactsReactivated  []string `json:"facts_reactivated"`
-	FactsRelinked     []string `json:"facts_relinked"`   // re-pointed to a later live fact
-	FactsDowngraded   []string `json:"facts_downgraded"` // tier lowered to remaining sources
+	EpisodesDeleted  []string `json:"episodes_deleted"`
+	FactsUnlearned   []string `json:"facts_unlearned"`
+	FactsKept        []string `json:"facts_kept_corroborated"` // still corroborated elsewhere
+	FactsReactivated []string `json:"facts_reactivated"`
+	FactsRelinked    []string `json:"facts_relinked"`   // re-pointed to a later live fact
+	FactsDowngraded  []string `json:"facts_downgraded"` // tier lowered to remaining sources
 }
 
 func newResult() *Result {
