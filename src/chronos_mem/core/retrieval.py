@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from chronos_mem.core.llm import LLMClient
+from chronos_mem.core.temporal import UNKNOWN_START
 from chronos_mem.core.trust import TrustTier, trust_weight
 from chronos_mem.db import queries as q
 from chronos_mem.db.queries import Scope, Temporal
@@ -252,7 +253,11 @@ async def search(
 
 
 def _fmt(dt: datetime | None) -> str:
-    return dt.date().isoformat() if dt else "present"
+    if dt is None:
+        return "present"
+    if dt <= UNKNOWN_START:
+        return "unknown"
+    return dt.date().isoformat()
 
 
 def _est_tokens(s: str) -> int:

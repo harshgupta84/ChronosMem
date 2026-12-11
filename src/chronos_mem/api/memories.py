@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from chronos_mem.core import retrieval
 from chronos_mem.core.ingest import IngestRequest, ingest_episode
 from chronos_mem.core.llm import LLMClient, get_llm
+from chronos_mem.core.session import MAX_EPISODE_TOKENS, Turn, est_tokens, ingest_session
 from chronos_mem.core.unlearn import UnlearnResult, unlearn_episodes, unlearn_source
 from chronos_mem.db import queries as q
 from chronos_mem.db.session import get_session
@@ -46,6 +47,18 @@ class IngestIn(BaseModel):
     source_uri: str | None = None
 
 
+def _ingest_json(res) -> dict:
+    return {
+        "episode_id": res.episode_id,
+        "trust_tier": res.trust_tier,
+        "injection_flags": res.injection_flags,
+        "extraction": res.extraction,
+        "error": res.error,
+        "outcomes": [o.__dict__ for o in res.outcomes],
+        "metrics": res.metrics,
+    }
+
+
 @router.post("/memories/ingest")
 async def ingest(
     body: IngestIn,
@@ -54,6 +67,13 @@ async def ingest(
 ) -> dict:
     if body.occurred_at.tzinfo is None:
         raise HTTPException(422, "occurred_at must include a timezone")
+    if est_tokens(body.content) > MAX_EPISODE_TOKENS:
+        # Would overflow the embedding window and degrade extraction; split it instead.
+        raise HTTPException(
+            413,
+            f"content is ~{est_tokens(body.content)} tokens (max {MAX_EPISODE_TOKENS} per "
+            "episode); send long conversations to /v1/memories/ingest_session",
+        )
     res = await ingest_episode(
         session,
         IngestRequest(
@@ -64,15 +84,50 @@ async def ingest(
         ),
         llm,
     )
-    return {
-        "episode_id": res.episode_id,
-        "trust_tier": res.trust_tier,
-        "injection_flags": res.injection_flags,
-        "extraction": res.extraction,
-        "error": res.error,
-        "outcomes": [o.__dict__ for o in res.outcomes],
-        "metrics": res.metrics,
-    }
+    return _ingest_json(res)
+
+
+class TurnIn(BaseModel):
+    role: str = Field(min_length=1, max_length=40)
+    content: str
+    at: datetime | None = None
+
+
+class SessionIn(BaseModel):
+    tenant_id: str
+    user_id: str
+    agent_id: str
+    source_type: str
+    session_date: datetime  # anchor for turns without their own timestamp; tz-aware
+    turns: list[TurnIn] = Field(min_length=1, max_length=2000)
+    session_uri: str | None = None  # shared source_uri of all chunks (default: generated)
+    trust_tier: int | None = None
+    visibility: Literal["private_agent", "shared_user", "shared_org"] = "shared_user"
+
+
+@router.post("/memories/ingest_session")
+async def ingest_session_endpoint(
+    body: SessionIn,
+    session: AsyncSession = Depends(get_session),
+    llm: LLMClient | None = Depends(get_llm_dep),
+) -> dict:
+    """Long multi-turn conversation -> ordered episodes, one LLM call each."""
+    if body.session_date.tzinfo is None or any(t.at and t.at.tzinfo is None for t in body.turns):
+        raise HTTPException(422, "session_date and turn timestamps must include a timezone")
+    uri = body.session_uri or f"session:{uuid4()}"
+    base = IngestRequest(
+        tenant_id=body.tenant_id, user_id=body.user_id, agent_id=body.agent_id,
+        source_type=body.source_type, raw_content="", occurred_at=body.session_date,
+        visibility=body.visibility, source_uri=uri, requested_tier=body.trust_tier,
+    )
+    res = await ingest_session(
+        session, base, [Turn(t.role, t.content, t.at) for t in body.turns],
+        body.session_date, llm,
+    )
+    episodes = [_ingest_json(r) for r in res.episodes]
+    totals = {k: sum(e["metrics"].get(k) or 0 for e in episodes)
+              for k in ("total_ms", "llm_calls", "embedding_calls", "total_tokens")}
+    return {"session_uri": uri, "episodes": episodes, "totals": totals}
 
 
 class SearchIn(BaseModel):

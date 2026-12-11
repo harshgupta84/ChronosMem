@@ -55,6 +55,8 @@ services:
     volumes:
       - ./tests:/app/tests
       - ./scripts:/app/scripts
+      - ./benchmarks:/app/benchmarks
+      - ./data:/app/data
     depends_on:
       migrate:
         condition: service_completed_successfully

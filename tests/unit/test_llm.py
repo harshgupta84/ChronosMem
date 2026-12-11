@@ -163,3 +163,74 @@ async def test_logs_model_latency_and_tokens(caplog):
     assert rec.model == "gemini-test"
     assert rec.latency_ms >= 0
     assert (rec.prompt_tokens, rec.output_tokens, rec.total_tokens) == (10, 5, 15)
+
+
+# --- rate limiting -------------------------------------------------------------------- #
+
+def _429_with_delay(seconds: str):
+    return genai_errors.ClientError(429, {"error": {
+        "code": 429, "message": "Resource exhausted", "status": "RESOURCE_EXHAUSTED",
+        "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo",
+                     "retryDelay": seconds}]}})
+
+
+def test_retry_after_parses_server_delay():
+    from chronos_mem.core.llm import _retry_after
+    assert _retry_after(_429_with_delay("17s")) == 17.0
+    assert _retry_after(_429_with_delay("0.5s")) == 0.5
+    assert _retry_after(_api_error(genai_errors.ClientError, 429)) is None
+    assert _retry_after(_api_error(genai_errors.ServerError, 503)) is None
+
+
+async def test_429_honours_server_delay_and_opens_shared_cooldown(monkeypatch):
+    import chronos_mem.core.llm as llm_mod
+    slept: list[float] = []
+
+    async def fake_sleep(d):
+        slept.append(d)
+
+    monkeypatch.setattr(llm_mod.asyncio, "sleep", fake_sleep)
+    client, sdk = make_client()
+    sdk.aio.models.generate_content.side_effect = [
+        _429_with_delay("7s"), gen_response(Out(name="ok", score=1))]
+    await client.generate_structured("x", Out)
+    assert any(abs(d - 7.0) < 0.01 for d in slept)  # tenacity slept the server delay
+    assert client.rate_limited == 1
+    # the cooldown is shared: another caller right now waits too
+    client._cooldown_until = llm_mod.time.monotonic() + 5
+    slept.clear()
+    sdk.aio.models.embed_content.side_effect = None
+    sdk.aio.models.embed_content.return_value = emb_response(1)
+    await client.embed_query("y")
+    assert slept and 4.0 < slept[0] <= 5.0
+
+
+async def test_server_delay_is_capped(monkeypatch):
+    import chronos_mem.core.llm as llm_mod
+    slept: list[float] = []
+
+    async def fake_sleep(d):
+        slept.append(d)
+
+    monkeypatch.setattr(llm_mod.asyncio, "sleep", fake_sleep)
+    client, sdk = make_client(max_retry_delay=30)
+    sdk.aio.models.generate_content.side_effect = [
+        _429_with_delay("3600s"), gen_response(Out(name="ok", score=1))]
+    await client.generate_structured("x", Out)
+    assert max(slept) == 30
+
+
+async def test_rate_limiter_spaces_calls(monkeypatch):
+    import chronos_mem.core.llm as llm_mod
+    clock = [100.0]
+    slept: list[float] = []
+
+    async def fake_sleep(d):
+        slept.append(d)
+
+    monkeypatch.setattr(llm_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(llm_mod.time, "monotonic", lambda: clock[0])
+    lim = llm_mod.RateLimiter(per_minute=60)  # one per second
+    for _ in range(3):
+        await lim.acquire()
+    assert slept == [1.0, 2.0]  # 1st immediate, then 1 s and 2 s later

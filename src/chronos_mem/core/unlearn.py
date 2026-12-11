@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from chronos_mem.db.locks import lock_user
 from chronos_mem.db.queries import Scope
 
 VISIBLE = "(visibility IN ('shared_user', 'shared_org') OR agent_id = :agent_id)"
@@ -60,6 +61,9 @@ async def _unlearn(
 ) -> UnlearnResult:
     base = {"tenant_id": scope.tenant_id, "user_id": scope.user_id, "agent_id": scope.agent_id}
     res = UnlearnResult()
+    # Same per-user lock as ingest: a rollback must not interleave with a concurrent
+    # supersession (it could reactivate a fact while a new one replaces it).
+    await lock_user(session, scope.tenant_id, scope.user_id)
 
     # 1. Lock + tombstone the target episodes (scoped by tenant/user/visibility).
     rows = await session.execute(
