@@ -19,7 +19,7 @@ Branch `golang` (from `feat/ingest-correctness`) ports the ChronosMem service fr
 | `core/batch.py`, `scripts/load_batch.py` | `internal/batch`, `chronosctl load` |
 | `api/` | `internal/api`, `cmd/chronosmem-api` |
 | `worker.py` (placeholder) | `internal/jobs`, `internal/profile`, `cmd/chronosmem-worker` |
-| Alembic | `migrations/*.sql` + `chronosctl migrate` |
+| Alembic | goose: `migrations/*.sql` (Up/Down) + `chronosctl migrate [up\|down [--to N]\|status]` |
 
 ## Where goroutines are used (and where they are not)
 
@@ -65,8 +65,10 @@ Branch `golang` (from `feat/ingest-correctness`) ports the ChronosMem service fr
   the Python code (474 date expressions across 6 anchors and timezones, 720 interval cases,
   injection spans, tier resolution, session chunking, and the full system + user prompts).
   The Go port reproduces all of it exactly, prompts byte for byte.
-- The SQL migrations produce a schema identical (pg_dump) to Alembic's head, and an
-  Alembic-migrated database is adopted without re-running anything.
+- The goose migrations produce a schema identical (pg_dump) to Alembic's head. A fresh
+  database round-trips up, down to 0, and up again. A database migrated by Alembic (0004)
+  or by the earlier built-in migrator is adopted into `goose_db_version` without re-running
+  anything, then only the newer migrations apply. The Alembic folder has been removed.
 - Integration tests on real Postgres + pgvector with a deterministic fake LLM: trust gate,
   supersession, injection stripping, search (current and as-of), provenance, unlearning with
   reactivation and purge, 16 concurrent writers on one single-cardinality slot (exactly one

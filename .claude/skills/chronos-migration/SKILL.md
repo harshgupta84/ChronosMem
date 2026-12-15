@@ -1,16 +1,35 @@
 ---
 name: chronos-migration
-description: Add or change the ChronosMem PostgreSQL schema via an Alembic migration. Use for any new table, column, index, constraint or extension.
+description: Add or change the ChronosMem PostgreSQL schema via a goose SQL migration. Use for any new table, column, index, constraint or extension.
 ---
 
-# Schema changes = SQL migrations (Go service)
+# Schema changes = goose SQL migrations
 
-Never edit an applied file in `migrations/`; add a new one. (Alembic under `alembic/` is
-legacy: `chronosctl migrate` adopts a database Alembic already migrated, up to 0004.)
+Migrations live in `migrations/` and are embedded into the Go binaries. They run with goose
+(github.com/pressly/goose/v3) from `chronosctl migrate`; applied versions are in
+`goose_db_version`. Never edit an applied file; add a new one.
 
-1. Create `migrations/NNNN_short_name.sql` (next number). Plain SQL, embedded at build time.
-2. Each file runs in one transaction; it is recorded in `schema_migrations`.
-3. Apply: `go run ./cmd/chronosctl migrate` (or `docker compose run --rm migrate`), then verify with `\d <table>` in psql.
+1. Create `migrations/NNNN_short_name.sql` (next number) with both sections:
+
+   ```sql
+   -- +goose Up
+   CREATE TABLE ...;
+
+   -- +goose Down
+   DROP TABLE ...;
+   ```
+
+   Each file runs in one transaction. Wrap functions or `DO $$` blocks in
+   `-- +goose StatementBegin` / `-- +goose StatementEnd`. For `CREATE INDEX CONCURRENTLY`
+   add `-- +goose NO TRANSACTION` at the top.
+2. Apply: `go run ./cmd/chronosctl migrate` (or `docker compose run --rm migrate`).
+   Check: `chronosctl migrate status`. Undo: `chronosctl migrate down` (one step) or
+   `chronosctl migrate down --to N`.
+3. Verify the round trip on a scratch database: `migrate`, `migrate down`, `migrate`, then
+   `\d <table>` in psql.
+
+Old databases: the first `migrate` adopts versions recorded in `alembic_version` (Python
+Alembic, up to 0004) or `schema_migrations` (earlier Go migrator) without re-running them.
 
 ## Rules from Plan.md
 - Trust tiers are exactly 10/20/30/40/50 (CHECK constraint); do not add others.

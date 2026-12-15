@@ -1,6 +1,6 @@
 # ChronosMem Database Schema
 
-Source of truth: `alembic/versions/0001_initial_schema.py`. PostgreSQL 16 with `vector` (pgvector), `pg_trgm` and `uuid-ossp`.
+Source of truth: `migrations/*.sql` (goose; `0001_initial_schema.sql` onward). PostgreSQL 16 with `vector` (pgvector), `pg_trgm` and `uuid-ossp`.
 
 ## How the tables fit together
 
@@ -147,9 +147,9 @@ Records what the system did and what it refused to do. For inspection (`GET /v1/
 
 Index: `(tenant_id, user_id, created_at DESC)` for recent-activity queries.
 
-## 6. `alembic_version`: managed by Alembic
+## 6. `goose_db_version`: managed by goose (replaces `alembic_version`)
 
-One row holding the current migration revision (`0001`). Not part of the application data model.
+One row per applied migration version (goose's bookkeeping). Databases first migrated by Alembic (`alembic_version`) or by the earlier built-in Go migrator (`schema_migrations`) are adopted on the first `chronosctl migrate`: their versions are recorded as applied without re-running. Not part of the application data model.
 
 ## Differences from Plan.md
 

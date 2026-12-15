@@ -11,8 +11,6 @@ COPY pyproject.toml ./
 RUN mkdir -p src/chronos_mem && touch src/chronos_mem/__init__.py \
     && pip install -e .
 
-COPY alembic.ini ./
-COPY alembic ./alembic
 COPY src ./src
 
 # Test image: adds pytest etc. tests/ and scripts/ are bind-mounted by compose (service `test`).

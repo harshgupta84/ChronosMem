@@ -2,6 +2,7 @@
 -- Trust tiers: 10 UNTRUSTED_EXTERNAL, 20 AGENT_INFERRED, 30 VERIFIED_SYSTEM,
 --              40 VERIFIED_USER, 50 SYSTEM_POLICY
 
+-- +goose Up
 CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
@@ -116,3 +117,10 @@ CREATE TABLE memory_audit_log (
 );
 
 CREATE INDEX idx_audit_tenant_user ON memory_audit_log (tenant_id, user_id, created_at DESC);
+
+-- +goose Down
+DROP TABLE IF EXISTS memory_audit_log CASCADE;
+DROP TABLE IF EXISTS fact_provenance CASCADE;
+DROP TABLE IF EXISTS facts CASCADE;
+DROP TABLE IF EXISTS entities CASCADE;
+DROP TABLE IF EXISTS episodes CASCADE;

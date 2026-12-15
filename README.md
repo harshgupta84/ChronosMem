@@ -18,6 +18,8 @@ curl -H "Authorization: Bearer cmk_..." localhost:8000/v1/memories/ingest \
   -d '{"user_id":"harsh","content":"I moved to Bangalore","source_type":"user_chat","occurred_at":"2025-01-20T12:00:00Z"}'
 ```
 
+Migrations run with goose: `docker compose run --rm ctl migrate status`, `... migrate down [--to N]`.
+
 ## Layout
 
 | Path | What |
@@ -26,7 +28,7 @@ curl -H "Authorization: Bearer cmk_..." localhost:8000/v1/memories/ingest \
 | `cmd/chronosmem-worker` | cold-path job worker (goroutine pool on a SKIP LOCKED queue) |
 | `cmd/chronosctl` | migrations, API keys, bulk loader, embedding repair, queue stats |
 | `internal/` | trust gate, temporal, predicates, ingest, retrieval, unlearn, llm, jobs, auth, profile |
-| `migrations/` | SQL migrations (adopts a database already migrated by Alembic) |
+| `migrations/` | goose SQL migrations with up and down sections (adopts a database already migrated by Alembic) |
 | `testdata/parity.json` | differential fixtures generated from the Python implementation |
 
 ## Tests

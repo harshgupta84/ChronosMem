@@ -1,6 +1,7 @@
 -- Cold-path job queue (PostgreSQL SKIP LOCKED, Plan.md section 4: no extra infra) and the
 -- pre-rendered user profile cache (Plan.md 6.2 cold path).
 
+-- +goose Up
 CREATE TABLE jobs (
     id           BIGSERIAL PRIMARY KEY,
     kind         TEXT NOT NULL,
@@ -35,3 +36,7 @@ CREATE TABLE user_profiles (
     built_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (tenant_id, user_id)
 );
+
+-- +goose Down
+DROP TABLE IF EXISTS user_profiles;
+DROP TABLE IF EXISTS jobs;

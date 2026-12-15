@@ -36,7 +36,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage: chronosctl <command> [flags]
 
 commands:
-  migrate                      apply pending schema migrations
+  migrate [up]                 apply pending schema migrations (goose)
+  migrate down [--to N]        roll back one migration, or down to version N
+  migrate status               list migrations and whether each is applied
   apikey create|list|revoke    manage API keys
   load                         bulk-load a JSONL file (benchmarks, backfills)
   repair                       fill missing embeddings for a tenant
@@ -55,7 +57,7 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "migrate":
-		err = cmdMigrate(ctx, s)
+		err = cmdMigrate(ctx, s, os.Args[2:])
 	case "apikey":
 		err = cmdAPIKey(ctx, s, os.Args[2:])
 	case "load":
@@ -73,20 +75,60 @@ func main() {
 	}
 }
 
-func cmdMigrate(ctx context.Context, s config.Settings) error {
+func cmdMigrate(ctx context.Context, s config.Settings, args []string) error {
+	sub := "up"
+	if len(args) > 0 {
+		sub, args = args[0], args[1:]
+	}
 	pool, err := db.Open(ctx, s.DatabaseURL)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
-	done, err := migrate.Up(ctx, pool)
-	for _, m := range done {
-		fmt.Println("applied", m)
+	switch sub {
+	case "up":
+		done, err := migrate.Up(ctx, pool)
+		for _, m := range done {
+			fmt.Println("applied", m)
+		}
+		if err == nil && len(done) == 0 {
+			fmt.Println("schema is up to date")
+		}
+		return err
+	case "down":
+		fs := flag.NewFlagSet("migrate down", flag.ExitOnError)
+		to := fs.Int64("to", -1, "roll back to this version (0 = everything); default: one step")
+		_ = fs.Parse(args)
+		var done []string
+		if *to >= 0 {
+			done, err = migrate.DownTo(ctx, pool, *to)
+		} else {
+			done, err = migrate.Down(ctx, pool)
+		}
+		for _, m := range done {
+			fmt.Println("rolled back", m)
+		}
+		if err == nil && len(done) == 0 {
+			fmt.Println("nothing to roll back")
+		}
+		return err
+	case "status":
+		st, err := migrate.Status(ctx, pool)
+		if err != nil {
+			return err
+		}
+		for _, m := range st {
+			at := "pending"
+			if !m.AppliedAt.IsZero() {
+				at = "applied " + m.AppliedAt.Format("2006-01-02 15:04:05")
+			}
+			fmt.Printf("%-40s %s\n", m.Source.Path, at)
+		}
+		return nil
+	default:
+		usage()
+		return nil
 	}
-	if err == nil && len(done) == 0 {
-		fmt.Println("schema is up to date")
-	}
-	return err
 }
 
 func cmdAPIKey(ctx context.Context, s config.Settings, args []string) error {

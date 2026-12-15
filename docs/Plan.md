@@ -77,7 +77,7 @@ Keep the stack boring, fast, and easy for any reviewer to boot with `docker comp
 
 - **Language & API:** Python 3.12 + FastAPI + Pydantic v2
 - **Database:** PostgreSQL 16 with `pgvector` (HNSW index) + native `tsvector` / `pg_trgm` (full-text & fuzzy entity matching)
-- **Migrations:** Alembic + SQLAlchemy 2.0 (async via `asyncpg`)
+- **Migrations:** goose SQL migrations in `migrations/` (originally Alembic + SQLAlchemy 2.0)
 - **Background Worker:** Lightweight async worker using `arq` (Redis) or PostgreSQL `SKIP LOCKED` job queue (zero extra infra if using PG queue)
 - **LLM & Embeddings:** Provider-agnostic adapter (OpenAI / Anthropic / Gemini / local Ollama or vLLM) with strict JSON Schema structured outputs
 - **MCP Interface:** Official `mcp` Python SDK exposing `memory_add`, `memory_search`, `memory_time_travel`, `memory_forget`
@@ -413,7 +413,7 @@ Create a realistic dataset of indirect prompt injections embedded inside simulat
 chronos-mem/
 ├── docker-compose.yml              # Postgres 16 (pgvector) + API + Worker
 ├── pyproject.toml
-├── alembic/                        # DB migrations
+├── migrations/                     # DB migrations (goose SQL)
 ├── src/
 │   └── chronos_mem/
 │       ├── api/                    # FastAPI routers, schemas, auth middleware

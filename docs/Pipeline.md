@@ -66,7 +66,7 @@ Current runtime configuration (`.env`): `LLM_PROVIDER=bedrock`, `BEDROCK_MODEL=z
 
 ## 2. Data model in one page
 
-Defined in `alembic/versions/0001…0004`; full detail in `SCHEMA.md`.
+Defined in `migrations/0001…0006` (goose); full detail in `SCHEMA.md`.
 
 | Table | One row is | Key columns |
 |---|---|---|
